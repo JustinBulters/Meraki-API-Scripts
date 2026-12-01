@@ -1,0 +1,19 @@
+# Script output (can contain serials, MACs, network names)
+*.csv
+*.log
+rf-report-*
+rf-change-*
+rf-copy-*
+
+# Local config / secrets
+config/settings.json
+*.secret
+*.key
+.env
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
