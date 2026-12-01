@@ -4,6 +4,8 @@
 rf-report-*
 rf-change-*
 rf-copy-*
+*.json
+MerakiBackup_*/
 
 # Local config / secrets
 config/settings.json

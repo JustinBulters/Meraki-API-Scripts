@@ -1,0 +1,465 @@
+<#
+.SYNOPSIS
+    Interactive Meraki wireless health report (read-only, GET requests only).
+
+.DESCRIPTION
+    Collects per access point: name, serial, network, model, status, RF profile, channel
+    utilization per band, current client count and connection statistics (association,
+    authentication, DHCP and DNS failures versus successes) for a chosen timespan.
+
+      [1] Full report                       - all APs of the organization (or all organizations)
+      [2] Worst 20 APs by channel utilization
+      [3] APs with the most connection failures (top 20)
+      [Q] Quit
+
+    Each report can be exported to CSV in the current folder.
+
+    Data sources (Meraki Dashboard API v1):
+      status          GET /organizations/{id}/devices/statuses
+      RF profile      GET /organizations/{id}/wireless/rfProfiles/assignments/byDevice
+                      (fallback per AP: GET /devices/{serial}/wireless/radio/settings)
+      utilization     GET /organizations/{id}/wireless/devices/channelUtilization/byDevice
+      clients         GET /organizations/{id}/wireless/clients/overview/byDevice (current count)
+      connection      GET /networks/{id}/wireless/devices/connectionStats (max timespan 7 days)
+    A metric that cannot be read (for example no permission or an unsupported model) is left
+    empty instead of failing the report.
+
+    The API key is asked interactively every time it runs and is never stored on disk,
+    so the script can be shared safely.
+
+    Works on Windows PowerShell 5.1 and PowerShell 7+.
+
+.EXAMPLE
+    .\Meraki-WirelessHealthReport.ps1
+#>
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$script:BaseUrl = 'https://api.meraki.com/api/v1'
+$script:Headers = $null
+$script:Cache   = @{}
+
+#region ================= Helpers =================
+
+function Invoke-Meraki {
+    param(
+        [ValidateSet('GET', 'PUT', 'POST')][string]$Method = 'GET',
+        [string]$Path,
+        [object]$Body,
+        [switch]$AllPages,
+        [hashtable]$Headers   # optional: use another API key (e.g. target org in a copy)
+    )
+    $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
+    $uri = if ($Path -like 'http*') { $Path } else { "$script:BaseUrl$Path" }
+    $results = @()
+    do {
+        $attempt = 0
+        while ($true) {
+            try {
+                $params = @{
+                    Uri             = $uri
+                    Method          = $Method
+                    Headers         = $useHeaders
+                    UseBasicParsing = $true
+                    ErrorAction     = 'Stop'
+                }
+                if ($PSVersionTable.PSVersion.Major -ge 7) {
+                    $params.PreserveAuthorizationOnRedirect = $true
+                }
+                if ($null -ne $Body) {
+                    $params.Body        = ($Body | ConvertTo-Json -Depth 10)
+                    $params.ContentType = 'application/json'
+                }
+                $resp = Invoke-WebRequest @params
+                break
+            }
+            catch {
+                $status = $null
+                $detail = $_.ErrorDetails.Message
+                $r = $_.Exception.Response
+                if ($r) { $status = [int]$r.StatusCode }
+                # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
+                if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
+                    try {
+                        $stream = $r.GetResponseStream()
+                        if ($stream.CanSeek) { $stream.Position = 0 }
+                        $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
+                    } catch {}
+                }
+                if ($status -eq 429 -and $attempt -lt 6) {
+                    $attempt++
+                    Start-Sleep -Seconds ([math]::Pow(2, $attempt))
+                    continue
+                }
+                $msg = if ($detail) { $detail } else { $_.Exception.Message }
+                throw "$Method $uri failed ($status): $msg"
+            }
+        }
+        $data = $null
+        if ($resp.Content) { $data = $resp.Content | ConvertFrom-Json }
+        if (-not $AllPages) { return $data }
+        $results += $data
+
+        $uri = $null
+        $link = ($resp.Headers['Link']) -join ','
+        if ($link -match '<([^>]+)>;\s*rel="?next"?') { $uri = $Matches[1] }
+    } while ($uri)
+    return $results
+}
+
+function Select-FromMenu {
+    param([object[]]$Items, [scriptblock]$Label, [string]$Title, [switch]$AllowBack)
+    Write-Host "`n$Title" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        Write-Host ("  [{0}] {1}" -f ($i + 1), (& $Label $Items[$i]))
+    }
+    if ($AllowBack) { Write-Host '  [B] Back' }
+    while ($true) {
+        $choice = Read-Host "Choose 1-$($Items.Count)$(if ($AllowBack) { ' or B' })"
+        if ($AllowBack -and $choice -match '^[bB]$') { return $null }
+        $n = 0
+        if ([int]::TryParse($choice, [ref]$n) -and $n -ge 1 -and $n -le $Items.Count) {
+            return $Items[$n - 1]
+        }
+        Write-Host 'Invalid choice.' -ForegroundColor Yellow
+    }
+}
+
+function Read-YesNo([string]$Question, [bool]$Default = $false) {
+    $hint = if ($Default) { '[Y/n]' } else { '[y/N]' }
+    $a = Read-Host "$Question $hint"
+    if ([string]::IsNullOrWhiteSpace($a)) { return $Default }
+    return $a -match '^[yYjJ]'
+}
+
+function Select-MultipleFromMenu {
+    # Returns one or more items. Input: "1", "1,3,5", "2-4" or "A" for all. "B" = back ($null).
+    param([object[]]$Items, [scriptblock]$Label, [string]$Title)
+    Write-Host "`n$Title" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        Write-Host ("  [{0}] {1}" -f ($i + 1), (& $Label $Items[$i]))
+    }
+    Write-Host '  [A] All    [B] Back'
+    while ($true) {
+        $choice = Read-Host 'Choose e.g. 1  or  1,3,5  or  2-4  or  A'
+        if ($choice -match '^[bB]$') { return $null }
+        if ($choice -match '^[aA]$') { return $Items }
+        $idx = @()
+        $valid = $true
+        foreach ($part in ($choice -split ',')) {
+            $part = $part.Trim()
+            if ($part -match '^(\d+)-(\d+)$') { $idx += [int]$Matches[1]..[int]$Matches[2] }
+            elseif ($part -match '^\d+$')     { $idx += [int]$part }
+            else { $valid = $false }
+        }
+        $idx = @($idx | Sort-Object -Unique)
+        if ($valid -and $idx.Count -gt 0 -and -not ($idx | Where-Object { $_ -lt 1 -or $_ -gt $Items.Count })) {
+            return @($idx | ForEach-Object { $Items[$_ - 1] })
+        }
+        Write-Host 'Invalid choice.' -ForegroundColor Yellow
+    }
+}
+
+function New-MerakiSession([string]$Prompt) {
+    # Asks for an API key, validates it and returns @{ Headers; Orgs }, or $null if the user gives up.
+    while ($true) {
+        $sec = Read-Host -Prompt $Prompt -AsSecureString
+        $key = (New-Object System.Net.NetworkCredential('', $sec)).Password
+        if ([string]::IsNullOrWhiteSpace($key)) { continue }
+
+        $key = $key.Trim()
+        # Meraki redirects api.meraki.com to an org-specific shard. PowerShell drops the
+        # Authorization header on redirects, so also send the Meraki-specific header,
+        # which survives the redirect.
+        $headers = @{
+            'Authorization'          = "Bearer $key"
+            'X-Cisco-Meraki-API-Key' = $key
+            'Accept'                 = 'application/json'
+        }
+        try {
+            $orgs = @(Invoke-Meraki -Path '/organizations' -Headers $headers)
+            Write-Host "API key OK - access to $($orgs.Count) organization(s)." -ForegroundColor Green
+            return [pscustomobject]@{ Headers = $headers; Orgs = $orgs }
+        } catch {
+            Write-Host "API key rejected: $_" -ForegroundColor Red
+            if (-not (Read-YesNo 'Try again?' $true)) { return $null }
+        }
+    }
+}
+
+function Connect-Meraki {
+    $session = New-MerakiSession 'Enter Meraki Dashboard API key'
+    if (-not $session) { exit 1 }
+    $script:Headers = $session.Headers
+    return $session.Orgs
+}
+
+#endregion
+
+#region ================= Data collection =================
+
+function Get-SafeName([string]$Text) { ($Text -replace '[^A-Za-z0-9]+', '-').Trim('-') }
+
+function Expand-Items([object[]]$Pages) {
+    # Some org-wide endpoints return { items: [...], meta: {...} } per page instead of a plain array.
+    foreach ($p in $Pages) {
+        if ($null -eq $p) { continue }
+        if ($p.PSObject.Properties['items']) { $p.items } else { $p }
+    }
+}
+
+function Get-RfProfileNamesFallback([object]$Net, [hashtable]$TplCache) {
+    $names = @{}
+    $profiles = @()
+    try { $profiles = @(Invoke-Meraki -Path "/networks/$($Net.id)/wireless/rfProfiles") } catch {}
+    if ($Net.configTemplateId) {
+        $tid = $Net.configTemplateId
+        if (-not $TplCache.ContainsKey($tid)) {
+            try { $TplCache[$tid] = @(Invoke-Meraki -Path "/networks/$tid/wireless/rfProfiles") }
+            catch { $TplCache[$tid] = @() }
+        }
+        $profiles += $TplCache[$tid]
+    }
+    foreach ($p in $profiles) { $names[$p.id] = $p.name }
+    return $names
+}
+
+function Get-OrgHealthRows([object]$Org, [int]$Timespan, [bool]$WithRf) {
+    $orgId = $Org.id
+    Write-Host "`nOrganization: $($Org.name)" -ForegroundColor Cyan
+
+    $netName = @{}
+    $netObj  = @{}
+    Invoke-Meraki -Path "/organizations/$orgId/networks?perPage=1000" -AllPages | ForEach-Object {
+        $netName[$_.id] = $_.name; $netObj[$_.id] = $_
+    }
+
+    # APs + status
+    Write-Host '  Reading AP status...' -ForegroundColor DarkGray
+    $aps = @(Invoke-Meraki -Path "/organizations/$orgId/devices/statuses?productTypes[]=wireless&perPage=1000" -AllPages)
+    if (-not $aps) { Write-Host '  No wireless devices.' -ForegroundColor Yellow; return @() }
+
+    # RF profile
+    $rfBySerial = @{}
+    if ($WithRf) {
+        Write-Host '  Reading RF profile assignments...' -ForegroundColor DarkGray
+        $ok = $false
+        try {
+            Expand-Items @(Invoke-Meraki -Path "/organizations/$orgId/wireless/rfProfiles/assignments/byDevice?perPage=1000" -AllPages) |
+                ForEach-Object {
+                    $rfBySerial[$_.serial] = if ($_.rfProfile -and $_.rfProfile.name) { $_.rfProfile.name } else { 'Default (inherited)' }
+                }
+            $ok = $true
+        } catch { Write-Warning "RF profile assignments (org-wide) failed, reading per AP instead: $_" }
+        if (-not $ok) {
+            $tplCache = @{}
+            $namesByNet = @{}
+            $i = 0
+            foreach ($ap in $aps) {
+                $i++
+                Write-Progress -Activity 'Reading AP radio settings' -Status $ap.serial -PercentComplete (100 * $i / [math]::Max(1, $aps.Count))
+                if (-not $namesByNet.ContainsKey($ap.networkId) -and $netObj.ContainsKey($ap.networkId)) {
+                    $namesByNet[$ap.networkId] = Get-RfProfileNamesFallback $netObj[$ap.networkId] $tplCache
+                }
+                try {
+                    $rfId = (Invoke-Meraki -Path "/devices/$($ap.serial)/wireless/radio/settings").rfProfileId
+                    if ($rfId) {
+                        $nm = $namesByNet[$ap.networkId]
+                        $rfBySerial[$ap.serial] = if ($nm -and $nm.ContainsKey($rfId)) { $nm[$rfId] } else { "Unknown ($rfId)" }
+                    } else { $rfBySerial[$ap.serial] = 'Default (inherited)' }
+                } catch { $rfBySerial[$ap.serial] = '' }
+            }
+            Write-Progress -Activity 'Reading AP radio settings' -Completed
+        }
+    }
+
+    # Channel utilization (average over the timespan, per band)
+    Write-Host '  Reading channel utilization...' -ForegroundColor DarkGray
+    $util = @{}
+    try {
+        Invoke-Meraki -Path "/organizations/$orgId/wireless/devices/channelUtilization/byDevice?perPage=1000&timespan=$Timespan&interval=3600" -AllPages |
+            ForEach-Object { $util[$_.serial] = $_ }
+    } catch { Write-Warning "Channel utilization not available: $_" }
+
+    # Client count (right now)
+    Write-Host '  Reading client counts...' -ForegroundColor DarkGray
+    $clients = @{}
+    try {
+        Expand-Items @(Invoke-Meraki -Path "/organizations/$orgId/wireless/clients/overview/byDevice?perPage=1000" -AllPages) |
+            ForEach-Object { $clients[$_.serial] = $_.counts.byStatus.online }
+    } catch { Write-Warning "Client counts not available: $_" }
+
+    # Connection statistics, one request per network that has APs
+    $stats = @{}
+    $netIds = @($aps | Select-Object -ExpandProperty networkId -Unique)
+    $i = 0
+    foreach ($nid in $netIds) {
+        $i++
+        Write-Progress -Activity 'Reading connection statistics' -Status $netName[$nid] -PercentComplete (100 * $i / [math]::Max(1, $netIds.Count))
+        try {
+            Invoke-Meraki -Path "/networks/$nid/wireless/devices/connectionStats?timespan=$Timespan" |
+                ForEach-Object { $stats[$_.serial] = $_.connectionStats }
+        } catch { Write-Warning "Connection statistics of '$($netName[$nid])': $_" }
+    }
+    Write-Progress -Activity 'Reading connection statistics' -Completed
+
+    foreach ($ap in $aps) {
+        $u = @{ '2.4' = $null; '5' = $null; '6' = $null }
+        $uMax = $null
+        if ($util.ContainsKey($ap.serial) -and $util[$ap.serial].byBand) {
+            foreach ($b in $util[$ap.serial].byBand) {
+                if ($b.total -and $null -ne $b.total.percentage) { $u["$($b.band)"] = [double]$b.total.percentage }
+            }
+            $vals = @($u.Values | Where-Object { $null -ne $_ })
+            if ($vals.Count -gt 0) { $uMax = ($vals | Measure-Object -Maximum).Maximum }
+        }
+        $cs = $stats[$ap.serial]
+        $fail = $null; $rate = $null
+        if ($cs) {
+            $fail = [int]$cs.assoc + [int]$cs.auth + [int]$cs.dhcp + [int]$cs.dns
+            $total = $fail + [int]$cs.success
+            if ($total -gt 0) { $rate = [math]::Round(100.0 * $fail / $total, 1) }
+        }
+        [pscustomobject][ordered]@{
+            Org             = $Org.name
+            Network         = $netName[$ap.networkId]
+            AP              = if ($ap.name) { $ap.name } else { $ap.mac }
+            Serial          = $ap.serial
+            Model           = $ap.model
+            Status          = $ap.status
+            RfProfile       = $rfBySerial[$ap.serial]
+            Util24GhzPct    = $u['2.4']
+            Util5GhzPct     = $u['5']
+            Util6GhzPct     = $u['6']
+            UtilMaxPct      = $uMax
+            Clients         = $clients[$ap.serial]
+            AssocFailures   = if ($cs) { [int]$cs.assoc } else { $null }
+            AuthFailures    = if ($cs) { [int]$cs.auth } else { $null }
+            DhcpFailures    = if ($cs) { [int]$cs.dhcp } else { $null }
+            DnsFailures     = if ($cs) { [int]$cs.dns } else { $null }
+            Successes       = if ($cs) { [int]$cs.success } else { $null }
+            TotalFailures   = $fail
+            FailureRatePct  = $rate
+        }
+    }
+}
+
+function Get-HealthData([object[]]$OrgList, [string]$ScopeName) {
+    $spans = @(
+        [pscustomobject]@{ Label = 'Last hour';   Seconds = 3600 }
+        [pscustomobject]@{ Label = 'Last 24 hours'; Seconds = 86400 }
+        [pscustomobject]@{ Label = 'Last 7 days'; Seconds = 604800 }
+    )
+    $span = Select-FromMenu -Items $spans -Title 'Timespan for utilization and connection statistics' -AllowBack -Label { param($s) $s.Label }
+    if (-not $span) { return $null }
+    $withRf = Read-YesNo 'Include the RF profile of each AP?' $true
+
+    $key = "$ScopeName|$($span.Seconds)|$withRf"
+    if ($script:Cache.ContainsKey($key)) {
+        if (Read-YesNo 'Data for these settings was already collected in this session. Use it again?' $true) {
+            return [pscustomobject]@{ Rows = $script:Cache[$key]; Span = $span }
+        }
+    }
+    $rows = @()
+    foreach ($o in $OrgList) {
+        try { $rows += @(Get-OrgHealthRows $o $span.Seconds $withRf) }
+        catch { Write-Host "Organization '$($o.name)' failed: $_" -ForegroundColor Red }
+    }
+    $script:Cache[$key] = $rows
+    return [pscustomobject]@{ Rows = $rows; Span = $span }
+}
+
+function Export-HealthCsv([object[]]$Rows, [string]$Topic, [string]$ScopeName) {
+    if (Read-YesNo 'Export this report to CSV?') {
+        $path = Join-Path (Get-Location) ("{0}_{1}_{2:yyyyMMdd-HHmmss}.csv" -f $Topic, (Get-SafeName $ScopeName), (Get-Date))
+        $Rows | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+        Write-Host "Saved to $path" -ForegroundColor Green
+    }
+}
+
+#endregion
+
+#region ================= Reports =================
+
+function Show-FullReport([object[]]$OrgList, [string]$ScopeName) {
+    $d = Get-HealthData $OrgList $ScopeName
+    if (-not $d) { return }
+    $rows = @($d.Rows)
+    if (-not $rows) { Write-Host 'No access points found.' -ForegroundColor Yellow; return }
+    $rows | Sort-Object Org, Network, AP |
+        Format-Table Network, AP, Model, Status, RfProfile, UtilMaxPct, Clients, TotalFailures, FailureRatePct -AutoSize | Out-Host
+    $online = @($rows | Where-Object Status -eq 'online').Count
+    Write-Host ("{0} AP(s), {1} online. Timespan: {2}. Client count is the number of clients right now." -f $rows.Count, $online, $d.Span.Label) -ForegroundColor Cyan
+    Export-HealthCsv $rows 'WirelessHealth' $ScopeName
+}
+
+function Show-WorstUtilization([object[]]$OrgList, [string]$ScopeName) {
+    $d = Get-HealthData $OrgList $ScopeName
+    if (-not $d) { return }
+    $rows = @($d.Rows | Where-Object { $null -ne $_.UtilMaxPct } | Sort-Object UtilMaxPct -Descending | Select-Object -First 20)
+    if (-not $rows) { Write-Host 'No channel utilization data available.' -ForegroundColor Yellow; return }
+    Write-Host "`nWorst 20 APs by channel utilization (highest band, average over: $($d.Span.Label))" -ForegroundColor Cyan
+    $rows | Format-Table Network, AP, Model, Status, Util24GhzPct, Util5GhzPct, Util6GhzPct, UtilMaxPct, Clients -AutoSize | Out-Host
+    Export-HealthCsv $rows 'WirelessWorstUtilization' $ScopeName
+}
+
+function Show-MostFailures([object[]]$OrgList, [string]$ScopeName) {
+    $d = Get-HealthData $OrgList $ScopeName
+    if (-not $d) { return }
+    $rows = @($d.Rows | Where-Object { $null -ne $_.TotalFailures -and $_.TotalFailures -gt 0 } |
+        Sort-Object TotalFailures -Descending | Select-Object -First 20)
+    if (-not $rows) { Write-Host 'No connection failures found in this timespan.' -ForegroundColor Green; return }
+    Write-Host "`nTop 20 APs by connection failures ($($d.Span.Label); association + authentication + DHCP + DNS)" -ForegroundColor Cyan
+    $rows | Format-Table Network, AP, Model, AssocFailures, AuthFailures, DhcpFailures, DnsFailures, TotalFailures, Successes, FailureRatePct -AutoSize | Out-Host
+    Export-HealthCsv $rows 'WirelessMostFailures' $ScopeName
+}
+
+#endregion
+
+#region ================= Main =================
+
+Write-Host '=====================================' -ForegroundColor Cyan
+Write-Host '   Meraki Wireless Health Report'      -ForegroundColor Cyan
+Write-Host '=====================================' -ForegroundColor Cyan
+
+$orgs = Connect-Meraki
+if ($orgs.Count -eq 0) { Write-Host 'This key has no organizations.' -ForegroundColor Red; exit 1 }
+
+function Select-Scope {
+    $items = @($orgs | ForEach-Object { [pscustomobject]@{ Name = $_.name; Orgs = @($_) } })
+    if ($orgs.Count -gt 1) {
+        $items = @([pscustomobject]@{ Name = 'All organizations'; Orgs = @($orgs) }) + $items
+    }
+    if ($items.Count -eq 1) { return $items[0] }
+    return (Select-FromMenu -Items $items -Title 'Select organization' -Label { param($s) $s.Name })
+}
+
+$scope = Select-Scope
+Write-Host "Scope: $($scope.Name)" -ForegroundColor Green
+
+while ($true) {
+    Write-Host "`n------------- Main menu -------------" -ForegroundColor Cyan
+    Write-Host "  Scope: $($scope.Name)   (everything below is read-only)"
+    Write-Host '  [1] Full report (read-only)'
+    Write-Host '  [2] Worst 20 APs by channel utilization (read-only)'
+    Write-Host '  [3] APs with the most connection failures (read-only)'
+    if ($orgs.Count -gt 1) { Write-Host '  [O] Switch organization' }
+    Write-Host '  [Q] Quit'
+    $choice = Read-Host 'Choice'
+
+    try {
+        switch -Regex ($choice) {
+            '^1$'    { Show-FullReport $scope.Orgs $scope.Name }
+            '^2$'    { Show-WorstUtilization $scope.Orgs $scope.Name }
+            '^3$'    { Show-MostFailures $scope.Orgs $scope.Name }
+            '^[oO]$' { if ($orgs.Count -gt 1) { $scope = Select-Scope } }
+            '^[qQ]$' { $script:Headers = $null; Write-Host 'Bye.'; return }
+            default  { Write-Host 'Invalid choice.' -ForegroundColor Yellow }
+        }
+    } catch {
+        Write-Host "Error: $_" -ForegroundColor Red
+    }
+}
+
+#endregion

@@ -3,18 +3,65 @@
 PowerShell scripts for the Cisco Meraki Dashboard API.
 
 All scripts ask for the API key interactively and never store it on disk.
-They run on Windows PowerShell 5.1 and PowerShell 7+.
+They run on Windows PowerShell 5.1 and PowerShell 7+. Each script is one self-contained `.ps1` file.
+
+Every script is menu-driven:
+
+- **(read-only)** options only send GET requests.
+- **Change** options show a preview, ask for confirmation (default No), and write a change log CSV.
 
 ## Scripts
 
+### Reports (read-only)
+
 | Script | What it does |
 |---|---|
-| [`scripts/Meraki-RfProfileTool.ps1`](scripts/Meraki-RfProfileTool.ps1) | Interactive RF profile tool: report which RF profile every AP uses, assign a template RF profile to all APs in its bound networks, and copy RF profiles between organizations, templates and networks. |
+| [`Meraki-DeviceInventory.ps1`](scripts/Meraki-DeviceInventory.ps1) | Inventory of every device in one or all organizations (model, serial, network, tags, firmware, status, IPs), plus counts per model and type. |
+| [`Meraki-DeviceStatusReport.ps1`](scripts/Meraki-DeviceStatusReport.ps1) | Devices that are offline, alerting or dormant, with when each was last seen. Can be filtered by network and product type. |
+| [`Meraki-LicenseReport.ps1`](scripts/Meraki-LicenseReport.ps1) | License overview (co-term and per-device), licenses that expire within N days, and end-of-sale / end-of-support status. |
+| [`Meraki-ClientReport.ps1`](scripts/Meraki-ClientReport.ps1) | Clients per network over a chosen time span, and the top 20 clients by usage. |
+| [`Meraki-UplinkHealthReport.ps1`](scripts/Meraki-UplinkHealthReport.ps1) | MX/Z/MG uplink status, loss and latency. Flags devices running on a backup or cellular uplink. |
+| [`Meraki-AdminAudit.ps1`](scripts/Meraki-AdminAudit.ps1) | Dashboard admins: admins without 2FA, inactive admins, and a cross-organization matrix. |
+| [`Meraki-ChangeLogExport.ps1`](scripts/Meraki-ChangeLogExport.ps1) | Exports the configuration change log for a date range. Can be filtered by admin and network. |
+| [`Meraki-WirelessHealthReport.ps1`](scripts/Meraki-WirelessHealthReport.ps1) | Per AP: channel utilization, client count, connection failures and RF profile. |
+| [`Meraki-PoeReport.ps1`](scripts/Meraki-PoeReport.ps1) | PoE energy use per switch and per port, and the top consumers. |
+
+### Wireless
+
+| Script | What it does |
+|---|---|
+| [`Meraki-RfProfileTool.ps1`](scripts/Meraki-RfProfileTool.ps1) | Reports which RF profile every AP uses. Assigns a template RF profile to all APs in its bound networks, and copies RF profiles between organizations, templates and networks. |
+| [`Meraki-SsidTool.ps1`](scripts/Meraki-SsidTool.ps1) | Views SSIDs. Copies SSIDs between networks, templates and organizations. Changes a PSK, or turns an SSID on or off, across many networks. |
+| [`Meraki-ApNamingTool.ps1`](scripts/Meraki-ApNamingTool.ps1) | Bulk-renames and re-tags devices from a CSV or a naming pattern (`{network}-AP-{nr:2}`), and adds or removes tags. |
+
+### Switching
+
+| Script | What it does |
+|---|---|
+| [`Meraki-SwitchPortTool.ps1`](scripts/Meraki-SwitchPortTool.ps1) | Report of all switch ports. Bulk-edits ports by range, tag or VLAN, or from an edited CSV. |
+| [`Meraki-SwitchPortCopy.ps1`](scripts/Meraki-SwitchPortCopy.ps1) | Copies the port configuration from one switch to others. Saves a switch's port configuration to JSON and restores it later. |
+
+### Organization admin
+
+| Script | What it does |
+|---|---|
+| [`Meraki-OrgDeploy.ps1`](scripts/Meraki-OrgDeploy.ps1) | Wizard that deploys a new organization. It creates a template per device type (MR / MS / MX) and asks every important question along the way. It also creates a custom RF profile and makes it the default, so the built-in Basic profiles are not touched. |
+| [`Meraki-FirmwareTool.ps1`](scripts/Meraki-FirmwareTool.ps1) | Firmware report, and scheduling or rescheduling upgrades for many networks. Bulk-sets upgrade windows. |
+| [`Meraki-NetworkBulkCreate.ps1`](scripts/Meraki-NetworkBulkCreate.ps1) | Creates networks from a CSV: binds them to a template, claims serials and sets addresses. Includes a dry-run validation. |
+| [`Meraki-TemplateBindingTool.ps1`](scripts/Meraki-TemplateBindingTool.ps1) | Template binding report. Binds, unbinds or rebinds networks in bulk. |
+| [`Meraki-AlertSettingsCopy.ps1`](scripts/Meraki-AlertSettingsCopy.ps1) | Views alert settings. Copies them between networks, templates and organizations, and remaps webhook servers. |
+| [`Meraki-ConfigBackup.ps1`](scripts/Meraki-ConfigBackup.ps1) | Backs up network and template configuration to JSON. Compares two backups, or two live networks. |
+
+Security appliance (MX) scripts are planned in [PLAN.md](PLAN.md).
 
 ## Usage
 
 ```powershell
-.\scripts\Meraki-RfProfileTool.ps1
+.\scripts\Meraki-DeviceInventory.ps1
 ```
 
-Reports and change logs are written as CSV files to the current folder. These are ignored by git, because they contain serial numbers and network names.
+Reports, change logs, JSON exports and `MerakiBackup_*` folders are written to the current folder. They are ignored by git, because they contain serial numbers, network names and configuration.
+
+## Status
+
+The scripts parse on PowerShell 5.1 and 7, but most have not been run against a live Meraki organization yet. Try each change option on a test network or organization first.
