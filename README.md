@@ -24,6 +24,7 @@ Every script is menu-driven:
 | [`Meraki-AdminAudit.ps1`](scripts/Meraki-AdminAudit.ps1) | Dashboard admins: admins without 2FA, inactive admins, and a cross-organization matrix. |
 | [`Meraki-ChangeLogExport.ps1`](scripts/Meraki-ChangeLogExport.ps1) | Exports the configuration change log for a date range. Can be filtered by admin and network. |
 | [`Meraki-WirelessHealthReport.ps1`](scripts/Meraki-WirelessHealthReport.ps1) | Per AP: channel utilization, client count, connection failures and RF profile. |
+| [`Meraki-OutdoorApReport.ps1`](scripts/Meraki-OutdoorApReport.ps1) | Shows in which organizations, networks and templates outdoor APs are used, with model, status, RF profile and address. Outdoor is detected by model (editable list). |
 | [`Meraki-PoeReport.ps1`](scripts/Meraki-PoeReport.ps1) | PoE energy use per switch and per port, and the top consumers. |
 
 ### Wireless
