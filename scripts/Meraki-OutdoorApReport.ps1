@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Justin Bulters
+# https://github.com/JustinBulters/Meraki-API-Scripts
+
 <#
 .SYNOPSIS
     Shows where outdoor access points are used: in which organization, network and template.
