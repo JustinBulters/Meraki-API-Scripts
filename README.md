@@ -134,6 +134,13 @@ Ran a script successfully against a real organization? Open an issue with the sc
 
 Found a security problem, for example a script that leaks an API key or writes sensitive data where it shouldn't? Please don't open a public issue. See [SECURITY.md](SECURITY.md).
 
+## How these scripts were made
+
+These scripts were written with AI assistance (Claude Code). I designed them, chose the API
+endpoints and safety rules (read-only by default, preview, confirmation, change log), and
+reviewed the code. As with any script from the internet, read it and test it on a lab
+network or organization before using it in production.
+
 ## Disclaimer
 
 This project is not affiliated with, endorsed by, or supported by Cisco Systems or Cisco Meraki.
