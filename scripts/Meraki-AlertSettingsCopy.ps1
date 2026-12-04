@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Justin Bulters
+# https://github.com/JustinBulters/Meraki-API-Scripts
+
 <#
 .SYNOPSIS
     Interactive Meraki alert settings tool: view and copy network/template alert settings.

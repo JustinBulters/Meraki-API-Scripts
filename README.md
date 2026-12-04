@@ -55,7 +55,39 @@ Every script is menu-driven:
 
 Security appliance (MX) scripts are planned in [PLAN.md](PLAN.md).
 
-## Usage
+## Getting started
+
+### 1. Get an API key
+
+1. In the Meraki Dashboard, open **your profile** (top right) → **My profile**.
+2. Under **API access**, click **Generate new API key** and copy it. The Dashboard shows the key only once.
+3. Make sure API access is enabled for the organization: **Organization → Settings → Dashboard API access**.
+
+The key has the same rights as the Dashboard admin account it belongs to. Give each script only what it needs:
+
+| Scripts | Admin access needed |
+|---|---|
+| Reports (read-only), and the read-only options of the other scripts | **Read-only** organization admin |
+| Change options (Wireless, Switching, Organization admin) | **Full** organization admin, or full network admin for the networks you change |
+
+The safest way is to create a separate Dashboard admin with read-only access and use that key for the report scripts.
+Keep a full-access key for the times you actually make changes, and revoke keys you no longer use.
+
+### 2. Allow the scripts to run
+
+Windows blocks `.ps1` files that were downloaded from the internet. After downloading or cloning the repo, run this once in the repo folder:
+
+```powershell
+Get-ChildItem .\scripts\*.ps1 | Unblock-File
+```
+
+If PowerShell still refuses to run scripts, allow local and signed scripts for your user account only:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+### 3. Run a script
 
 ```powershell
 .\scripts\Meraki-DeviceInventory.ps1
@@ -63,6 +95,62 @@ Security appliance (MX) scripts are planned in [PLAN.md](PLAN.md).
 
 Reports, change logs, JSON exports and `MerakiBackup_*` folders are written to the current folder. They are ignored by git, because they contain serial numbers, network names and configuration.
 
+### Rate limits
+
+The Meraki Dashboard API allows about 10 requests per second per organization. The scripts handle this for you: when the API answers with HTTP 429 (too many requests), they wait and retry.
+Large organizations can still take a while, and other API integrations on the same organization share the same limit.
+
 ## Status
 
 The scripts parse on PowerShell 5.1 and 7, but most have not been run against a live Meraki organization yet. Try each change option on a test network or organization first.
+
+| Script | Tested against a live organization |
+|---|---|
+| `Meraki-DeviceInventory.ps1` | Not yet |
+| `Meraki-DeviceStatusReport.ps1` | Not yet |
+| `Meraki-LicenseReport.ps1` | Not yet |
+| `Meraki-ClientReport.ps1` | Not yet |
+| `Meraki-UplinkHealthReport.ps1` | Not yet |
+| `Meraki-AdminAudit.ps1` | Not yet |
+| `Meraki-ChangeLogExport.ps1` | Not yet |
+| `Meraki-WirelessHealthReport.ps1` | Not yet |
+| `Meraki-OutdoorApReport.ps1` | Not yet |
+| `Meraki-PoeReport.ps1` | Not yet |
+| `Meraki-RfProfileTool.ps1` | Not yet |
+| `Meraki-SsidTool.ps1` | Not yet |
+| `Meraki-ApNamingTool.ps1` | Not yet |
+| `Meraki-SwitchPortTool.ps1` | Not yet |
+| `Meraki-SwitchPortCopy.ps1` | Not yet |
+| `Meraki-OrgDeploy.ps1` | Not yet |
+| `Meraki-FirmwareTool.ps1` | Not yet |
+| `Meraki-NetworkBulkCreate.ps1` | Not yet |
+| `Meraki-TemplateBindingTool.ps1` | Not yet |
+| `Meraki-AlertSettingsCopy.ps1` | Not yet |
+| `Meraki-ConfigBackup.ps1` | Not yet |
+
+Ran a script successfully against a real organization? Open an issue with the script name and your PowerShell version, so this table can be updated.
+
+## Security
+
+Found a security problem, for example a script that leaks an API key or writes sensitive data where it shouldn't? Please don't open a public issue. See [SECURITY.md](SECURITY.md).
+
+## How these scripts were made
+
+These scripts were written with AI assistance (Claude Code). I designed them, chose the API
+endpoints and safety rules (read-only by default, preview, confirmation, change log), and
+reviewed the code. As with any script from the internet, read it and test it on a lab
+network or organization before using it in production.
+
+## Disclaimer
+
+This project is not affiliated with, endorsed by, or supported by Cisco Systems or Cisco Meraki.
+"Meraki" is a trademark of Cisco Systems, Inc.
+
+These scripts make changes to live network configurations. They are provided as-is, without
+warranty of any kind (see [LICENSE](LICENSE)). Always test change options on a lab network or organization
+first, and use an API key with the minimum access level needed. A read-only key is enough
+for all report scripts.
+
+## License
+
+[MIT](LICENSE) © 2026 Justin Bulters. You can use, change and share these scripts, also commercially, as long as you keep the copyright and license notice.

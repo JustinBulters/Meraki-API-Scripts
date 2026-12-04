@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Justin Bulters
+# https://github.com/JustinBulters/Meraki-API-Scripts
+
 <#
 .SYNOPSIS
     Interactive Meraki tool to create many networks from a CSV file.
