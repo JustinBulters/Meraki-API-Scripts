@@ -1,3 +1,4 @@
+| [`Meraki-RfProfileTool-v2.ps1`](scripts/Meraki-RfProfileTool-v2.ps1) | Faster version of the RF profile tool: reads all AP RF profiles with one org-wide call and runs lookups and changes in parallel (`-MaxParallel`). Same menus and logs. |
 # Meraki API Scripts
 
 PowerShell scripts for the Cisco Meraki Dashboard API.
@@ -25,6 +26,7 @@ Every script is menu-driven:
 | [`Meraki-ChangeLogExport.ps1`](scripts/Meraki-ChangeLogExport.ps1) | Exports the configuration change log for a date range. Can be filtered by admin and network. |
 | [`Meraki-WirelessHealthReport.ps1`](scripts/Meraki-WirelessHealthReport.ps1) | Per AP: channel utilization, client count, connection failures and RF profile. |
 | [`Meraki-OutdoorApReport.ps1`](scripts/Meraki-OutdoorApReport.ps1) | Shows in which organizations, networks and templates outdoor APs are used, with model, status, RF profile and address. Outdoor is detected by model (editable list). |
+| [`Meraki-SnmpReport.ps1`](scripts/Meraki-SnmpReport.ps1) | SNMP per organization (Dashboard polling) and per network (device polling): enabled, v2c/v3, community string, v3 user, authentication and privacy. |
 | [`Meraki-PoeReport.ps1`](scripts/Meraki-PoeReport.ps1) | PoE energy use per switch and per port, and the top consumers. |
 
 ### Wireless
