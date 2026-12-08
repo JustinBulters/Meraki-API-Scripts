@@ -40,8 +40,8 @@
 
 .PARAMETER MaxParallel
     Number of API calls in flight at once. Meraki allows ~10 requests/second per
-    organization; the default of 6 is the sweet spot (max 10). Higher is usually slower: the calls
-    then mostly wait on 429 rate-limit retries. Lower it if other tools use the API at the same time.
+    organization; all calls share one pacer that stays just under that, so a higher value does
+    not cause rate-limit errors. The default of 6 is enough to reach that speed (max 10).
 
 .EXAMPLE
     .\Meraki-WirelessHealthReport.ps1
@@ -80,6 +80,12 @@ function Invoke-Meraki {
     $uri = if ($Path -like 'http*') { $Path } else { "$script:BaseUrl$Path" }
     $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 10 } else { $null }
     $results = New-Object System.Collections.Generic.List[object]
+    # Shared pacer: every call, also from parallel workers, takes the next free time slot, so the script
+    # as a whole stays just under Meraki's limit of ~10 calls/second per organization.
+    if (-not $script:RateLimiter) {
+        $script:RateLimiter = [hashtable]::Synchronized(@{ Next = [datetime]::UtcNow; IntervalMs = 110 })
+    }
+    $rl = $script:RateLimiter
     do {
         $attempt   = 0
         $redirects = 0
@@ -90,6 +96,14 @@ function Invoke-Meraki {
             if ($u.Scheme -ne 'https' -or $u.Host -notmatch '(^|\.)meraki\.(com|cn|ca)$') {
                 throw "$Method refused: will not send the API key to $($u.Scheme)://$($u.Host)"
             }
+            [System.Threading.Monitor]::Enter($rl.SyncRoot)
+            try {
+                $now  = [datetime]::UtcNow
+                $slot = if ($rl.Next -gt $now) { $rl.Next } else { $now }
+                $rl.Next = $slot.AddMilliseconds($rl.IntervalMs)
+            } finally { [System.Threading.Monitor]::Exit($rl.SyncRoot) }
+            $delay = ($slot - [datetime]::UtcNow).TotalMilliseconds
+            if ($delay -gt 1) { Start-Sleep -Milliseconds ([int]$delay) }
             $params = @{
                 Uri                = $uri
                 Method             = $Method
@@ -146,8 +160,6 @@ function Invoke-Meraki {
             }
             if ($status -eq 429 -and $attempt -lt 10) {
                 $attempt++
-                # Wait at least Meraki's Retry-After, but keep backing off exponentially (1, 2, 4 .. 30 s):
-                # parallel workers that all retry after the same 1 s would hit the limit again.
                 $retryAfter = 0.0
                 try {
                     if ($r -is [System.Net.HttpWebResponse]) {
@@ -156,9 +168,14 @@ function Invoke-Meraki {
                         $retryAfter = $r.Headers.RetryAfter.Delta.TotalSeconds
                     }
                 } catch {}
-                $wait = [math]::Max($retryAfter, [math]::Min(30, [math]::Pow(2, $attempt - 1)))
-                # Random extra delay, so parallel workers spread out instead of retrying together
-                Start-Sleep -Milliseconds ([int]($wait * 1000) + (Get-Random -Minimum 100 -Maximum 1000))
+                # Pause the shared pacer, so ALL workers wait (instead of each retrying on its own).
+                # Wait Retry-After (usually 1 s); a call that keeps getting 429 backs off further (max 8 s).
+                $wait = [math]::Max([math]::Max($retryAfter, 1), [math]::Min(8, [math]::Pow(2, $attempt - 2)))
+                [System.Threading.Monitor]::Enter($rl.SyncRoot)
+                try {
+                    $resume = [datetime]::UtcNow.AddSeconds($wait)
+                    if ($rl.Next -lt $resume) { $rl.Next = $resume }
+                } finally { [System.Threading.Monitor]::Exit($rl.SyncRoot) }
                 continue
             }
             if ($errMsg) { throw "$Method $uri failed ($status): $errMsg" }
@@ -193,11 +210,12 @@ function Invoke-MerakiParallel {
     $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
     $def        = ${function:Invoke-Meraki}.ToString()
     $worker = {
-        param($Def, $BaseUrl, $Headers, $Method, $Path, $Body, $AllPages)
+        param($Def, $BaseUrl, $Headers, $Method, $Path, $Body, $AllPages, $RateLimiter)
         $ErrorActionPreference = 'Stop'
         $ProgressPreference    = 'SilentlyContinue'
-        $script:BaseUrl = $BaseUrl
-        $script:Headers = $Headers
+        $script:BaseUrl     = $BaseUrl
+        $script:Headers     = $Headers
+        $script:RateLimiter = $RateLimiter   # the same pacer object as the main script, shared by all workers
         ${function:Invoke-Meraki} = [scriptblock]::Create($Def)
         try {
             [pscustomobject]@{ Ok = $true; Data = (Invoke-Meraki -Method $Method -Path $Path -Body $Body -AllPages:$AllPages); Error = $null }
@@ -206,6 +224,9 @@ function Invoke-MerakiParallel {
         }
     }
 
+    if (-not $script:RateLimiter) {
+        $script:RateLimiter = [hashtable]::Synchronized(@{ Next = [datetime]::UtcNow; IntervalMs = 110 })
+    }
     $maxParallel = if ($script:MaxParallel) { $script:MaxParallel } else { 6 }
     $pool = [runspacefactory]::CreateRunspacePool(1, [math]::Max(1, [math]::Min($maxParallel, $Requests.Count)))
     $pool.Open()
@@ -216,7 +237,7 @@ function Invoke-MerakiParallel {
             $ps = [powershell]::Create()
             $ps.RunspacePool = $pool
             [void]$ps.AddScript($worker).AddArgument($def).AddArgument($script:BaseUrl).AddArgument($useHeaders).
-                AddArgument($method).AddArgument($req.Path).AddArgument($req.Body).AddArgument([bool]$req.AllPages)
+                AddArgument($method).AddArgument($req.Path).AddArgument($req.Body).AddArgument([bool]$req.AllPages).AddArgument($script:RateLimiter)
             $jobs.Add([pscustomobject]@{ Key = $req.Key; PS = $ps; Handle = $ps.BeginInvoke() })
         }
 

@@ -18,5 +18,7 @@ Do not report them again as findings, and do not "fix" them unless the owner ask
 - All scripts share the same `Invoke-Meraki` / `Invoke-MerakiParallel` / `ConvertTo-SafeCsvRow`
   helpers. Change them in every script at once, so the copies stay identical.
 - `Invoke-Meraki` only sends the API key over https to `*.meraki.com` / `.cn` / `.ca` hosts and
-  follows redirects by hand (after checking the host).
+  follows redirects by hand (after checking the host). All calls, also from parallel runspaces, share one
+  pacer ($script:RateLimiter, 110 ms per call) so the script stays under Meraki's ~10 calls/s per org;
+  a 429 pauses that shared pacer instead of each worker backing off on its own.
 - Every CSV export goes through `ConvertTo-SafeCsvRow` (formula-injection guard).
