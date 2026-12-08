@@ -61,7 +61,8 @@ Security appliance (MX) scripts are planned in [PLAN.md](PLAN.md).
 
 The scripts use org-wide API calls where Meraki offers them. Where a call per network, switch or
 port is unavoidable, the scripts that need it run those calls in parallel. Set how many run at once
-with `-MaxParallel` (1-16, default 6). Lower it if you see many "429 Too Many Requests" retries.
+with `-MaxParallel` (1-10, default 6). Meraki allows about 10 calls per second per organization, so a
+higher value is usually slower, not faster. Lower it if other tools use the API at the same time.
 Rate-limit (429) responses are retried automatically, honouring Meraki's `Retry-After` header.
 
 ## Getting started

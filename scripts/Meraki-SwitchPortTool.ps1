@@ -47,7 +47,8 @@
 
 .PARAMETER MaxParallel
     Number of API calls in flight at once. Meraki allows ~10 requests/second per
-    organization; the default of 6 stays close to that. Lower it if you see many 429 retries.
+    organization; the default of 6 is the sweet spot (max 10). Higher is usually slower: the calls
+    then mostly wait on 429 rate-limit retries. Lower it if other tools use the API at the same time.
 
 .EXAMPLE
     .\Meraki-SwitchPortTool.ps1
@@ -56,7 +57,7 @@
     .\Meraki-SwitchPortTool.ps1 -MaxParallel 4
 #>
 param(
-    [ValidateRange(1, 16)][int]$MaxParallel = 6
+    [ValidateRange(1, 10)][int]$MaxParallel = 6
 )
 
 $ErrorActionPreference = 'Stop'
@@ -149,20 +150,21 @@ function Invoke-Meraki {
                 $uri = ([uri]::new([uri]$uri, $location)).AbsoluteUri   # host is checked at the top of the loop
                 continue
             }
-            if ($status -eq 429 -and $attempt -lt 8) {
+            if ($status -eq 429 -and $attempt -lt 10) {
                 $attempt++
-                # Honour Meraki's Retry-After header, else back off exponentially
-                $wait = 0.0
+                # Wait at least Meraki's Retry-After, but keep backing off exponentially (1, 2, 4 .. 30 s):
+                # parallel workers that all retry after the same 1 s would hit the limit again.
+                $retryAfter = 0.0
                 try {
                     if ($r -is [System.Net.HttpWebResponse]) {
-                        [void][double]::TryParse([string]$r.Headers['Retry-After'], [ref]$wait)
+                        [void][double]::TryParse([string]$r.Headers['Retry-After'], [ref]$retryAfter)
                     } elseif ($r.Headers.RetryAfter -and $r.Headers.RetryAfter.Delta) {
-                        $wait = $r.Headers.RetryAfter.Delta.TotalSeconds
+                        $retryAfter = $r.Headers.RetryAfter.Delta.TotalSeconds
                     }
                 } catch {}
-                if ($wait -le 0) { $wait = [math]::Min(30, [math]::Pow(2, $attempt)) }
-                # Jitter, so parallel workers don't all retry at the same moment
-                Start-Sleep -Milliseconds ([int]($wait * 1000) + (Get-Random -Minimum 50 -Maximum 750))
+                $wait = [math]::Max($retryAfter, [math]::Min(30, [math]::Pow(2, $attempt - 1)))
+                # Random extra delay, so parallel workers spread out instead of retrying together
+                Start-Sleep -Milliseconds ([int]($wait * 1000) + (Get-Random -Minimum 100 -Maximum 1000))
                 continue
             }
             if ($errMsg) { throw "$Method $uri failed ($status): $errMsg" }
