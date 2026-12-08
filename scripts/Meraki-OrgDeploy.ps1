@@ -54,17 +54,23 @@
     The API key is asked interactively every time it runs and is never stored on disk.
     Works on Windows PowerShell 5.1 and PowerShell 7+.
 
+    Faster: the organization's networks / configTemplates lists are cached for the session (refreshed
+    after a create), and VLANs / SSIDs are read once per template as a list instead of one GET per item.
+
 .EXAMPLE
     .\Meraki-OrgDeploy.ps1
 #>
 
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol       = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::DefaultConnectionLimit = 32     # 5.1 default is 2 per host
+[Net.ServicePointManager]::Expect100Continue      = $false
 
 $script:BaseUrl = 'https://api.meraki.com/api/v1'
 $script:Headers = $null
+$script:Cache   = @{}                  # session cache: "networks|<org>", "templates|<org>", "vlans|<net>", "ssids|<net>"
 
-$script:Orgs      = @()                # organizations this API key can access
+$script:Orgs     = @()                # organizations this API key can access
 $script:A         = [ordered]@{}       # answers of this run (never contains secrets)
 $script:Loaded    = $null              # answers loaded from a previous OrgDeploy JSON (defaults)
 $script:Secrets   = @{}                # PSKs / RADIUS secrets / SNMP passwords, in memory only
@@ -105,62 +111,123 @@ function Invoke-Meraki {
         [switch]$AllPages,
         [hashtable]$Headers   # optional: use another API key (e.g. target org in a copy)
     )
+    # Invoke-WebRequest draws its own progress bar, which makes it very slow on 5.1
+    $ProgressPreference = 'SilentlyContinue'
+
     $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
     $uri = if ($Path -like 'http*') { $Path } else { "$script:BaseUrl$Path" }
-    $results = @()
+    $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 10 } else { $null }
+    $results = New-Object System.Collections.Generic.List[object]
     do {
-        $attempt = 0
+        $attempt   = 0
+        $redirects = 0
         while ($true) {
-            try {
-                $params = @{
-                    Uri             = $uri
-                    Method          = $Method
-                    Headers         = $useHeaders
-                    UseBasicParsing = $true
-                    ErrorAction     = 'Stop'
-                }
-                if ($PSVersionTable.PSVersion.Major -ge 7) {
-                    $params.PreserveAuthorizationOnRedirect = $true
-                }
-                if ($null -ne $Body) {
-                    $params.Body        = ($Body | ConvertTo-Json -Depth 10)
-                    $params.ContentType = 'application/json'
-                }
-                $resp = Invoke-WebRequest @params
-                break
+            # The API key is only ever sent over https to a Meraki host
+            # (pagination links and redirects come from the response, so check every hop).
+            $u = [uri]$uri
+            if ($u.Scheme -ne 'https' -or $u.Host -notmatch '(^|\.)meraki\.(com|cn|ca)$') {
+                throw "$Method refused: will not send the API key to $($u.Scheme)://$($u.Host)"
             }
-            catch {
-                $status = $null
-                $detail = $_.ErrorDetails.Message
-                $r = $_.Exception.Response
-                if ($r) { $status = [int]$r.StatusCode }
-                # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
-                if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
-                    try {
-                        $stream = $r.GetResponseStream()
-                        if ($stream.CanSeek) { $stream.Position = 0 }
-                        $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
-                    } catch {}
-                }
-                if ($status -eq 429 -and $attempt -lt 6) {
-                    $attempt++
-                    Start-Sleep -Seconds ([math]::Pow(2, $attempt))
-                    continue
-                }
-                $msg = if ($detail) { $detail } else { $_.Exception.Message }
-                throw "$Method $uri failed ($status): $msg"
+            $params = @{
+                Uri                = $uri
+                Method             = $Method
+                Headers            = $useHeaders
+                UseBasicParsing    = $true
+                MaximumRedirection = 0               # redirects are followed below, after the host check
+                ErrorAction        = 'SilentlyContinue'  # 5.1 only returns a 3xx response this way
+                ErrorVariable      = 'iwrError'
             }
+            if ($null -ne $json) {
+                $params.Body        = $json
+                $params.ContentType = 'application/json'
+            }
+            $iwrError = $null
+            $resp     = $null
+            # HTTP 4xx/5xx are terminating errors; 3xx (5.1) is a non-terminating one with a response
+            try { $resp = Invoke-WebRequest @params } catch { $iwrError = @($_) }
+
+            $status   = $null
+            $location = $null
+            $detail   = $null
+            $errMsg   = $null
+            if ($resp -and -not $iwrError) {
+                $status = [int]$resp.StatusCode
+                if ($status -ge 300 -and $status -lt 400) { $location = [string]($resp.Headers['Location'] | Select-Object -First 1) }
+            } else {
+                $err = if ($iwrError) { $iwrError[0] } else { $null }
+                $r = if ($err) { $err.Exception.Response } else { $null }
+                if ($resp -and -not $r) { $status = [int]$resp.StatusCode }
+                if ($r) { try { $status = [int]$r.StatusCode } catch {} }
+                if ($status -ge 300 -and $status -lt 400) {
+                    if ($resp) { $location = [string]($resp.Headers['Location'] | Select-Object -First 1) }
+                    elseif ($r -is [System.Net.HttpWebResponse]) { $location = $r.Headers['Location'] }
+                    elseif ($r -and $r.Headers.Location) { $location = [string]$r.Headers.Location }
+                }
+                if (-not $location) {
+                    $detail = if ($err) { $err.ErrorDetails.Message } else { $null }
+                    # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
+                    if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
+                        try {
+                            $stream = $r.GetResponseStream()
+                            if ($stream.CanSeek) { $stream.Position = 0 }
+                            $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
+                        } catch {}
+                    }
+                    $errMsg = if ($detail) { $detail } elseif ($err) { $err.Exception.Message } else { 'No response' }
+                }
+            }
+
+            if ($location) {
+                if (++$redirects -gt 5) { throw "$Method $uri failed: too many redirects" }
+                $uri = ([uri]::new([uri]$uri, $location)).AbsoluteUri   # host is checked at the top of the loop
+                continue
+            }
+            if ($status -eq 429 -and $attempt -lt 8) {
+                $attempt++
+                # Honour Meraki's Retry-After header, else back off exponentially
+                $wait = 0.0
+                try {
+                    if ($r -is [System.Net.HttpWebResponse]) {
+                        [void][double]::TryParse([string]$r.Headers['Retry-After'], [ref]$wait)
+                    } elseif ($r.Headers.RetryAfter -and $r.Headers.RetryAfter.Delta) {
+                        $wait = $r.Headers.RetryAfter.Delta.TotalSeconds
+                    }
+                } catch {}
+                if ($wait -le 0) { $wait = [math]::Min(30, [math]::Pow(2, $attempt)) }
+                # Jitter, so parallel workers don't all retry at the same moment
+                Start-Sleep -Milliseconds ([int]($wait * 1000) + (Get-Random -Minimum 50 -Maximum 750))
+                continue
+            }
+            if ($errMsg) { throw "$Method $uri failed ($status): $errMsg" }
+            break
         }
         $data = $null
         if ($resp.Content) { $data = $resp.Content | ConvertFrom-Json }
         if (-not $AllPages) { return $data }
-        $results += $data
+        foreach ($d in @($data)) { $results.Add($d) }
 
         $uri = $null
         $link = ($resp.Headers['Link']) -join ','
         if ($link -match '<([^>]+)>;\s*rel="?next"?') { $uri = $Matches[1] }
     } while ($uri)
-    return $results
+    return $results.ToArray()
+}
+
+function ConvertTo-SafeCsvRow {
+    # Guards CSV exports against formula injection: a text value starting with = + - @ TAB or CR
+    # (e.g. a device named '=HYPERLINK(...)') gets a leading ' so Excel shows it as text.
+    # Use: $rows | ConvertTo-SafeCsvRow | Export-Csv ...
+    param([Parameter(ValueFromPipeline = $true)][object]$InputObject)
+    process {
+        if ($null -eq $InputObject) { return }
+        $o = [ordered]@{}
+        foreach ($p in $InputObject.PSObject.Properties) {
+            $v = $p.Value
+            if ($v -is [string] -and $v -match '^[=+\-@\t\r]' -and $v -notmatch '^-?\d+([.,]\d+)?$') { $v = "'" + $v }
+            $o[$p.Name] = $v
+        }
+        [pscustomobject]$o
+    }
 }
 
 function Select-FromMenu {
@@ -613,8 +680,12 @@ function Read-StepOrganization {
             if (-not $org) { throw 'WIZARD-BACK' }
             $nets = @(); $tpls = @()
             try {
-                $nets = @(Invoke-Meraki -Path "/organizations/$($org.id)/networks?perPage=1000" -AllPages)
-                $tpls = @(Invoke-Meraki -Path "/organizations/$($org.id)/configTemplates")
+                $ck = "networks|$($org.id)"
+                if (-not $script:Cache.ContainsKey($ck)) { $script:Cache[$ck] = @(Invoke-Meraki -Path "/organizations/$($org.id)/networks?perPage=1000" -AllPages) }
+                $nets = @($script:Cache[$ck])
+                $ck = "templates|$($org.id)"
+                if (-not $script:Cache.ContainsKey($ck)) { $script:Cache[$ck] = @(Invoke-Meraki -Path "/organizations/$($org.id)/configTemplates") }
+                $tpls = @($script:Cache[$ck])
             } catch { Write-Warning "Could not read the organization contents: $_" }
             if ($nets.Count -or $tpls.Count) {
                 Write-Host "'$($org.name)' is not empty: $($nets.Count) network(s), $($tpls.Count) template(s)." -ForegroundColor Yellow
@@ -1125,7 +1196,9 @@ function Read-StepMX {
         }
         $hubs = @()
         try {
-            $hubs = @(Invoke-Meraki -Path "/organizations/$($script:A.Org.ExistingId)/networks?perPage=1000" -AllPages |
+            $ck = "networks|$($script:A.Org.ExistingId)"
+            if (-not $script:Cache.ContainsKey($ck)) { $script:Cache[$ck] = @(Invoke-Meraki -Path "/organizations/$($script:A.Org.ExistingId)/networks?perPage=1000" -AllPages) }
+            $hubs = @($script:Cache[$ck] |
                 Where-Object { $_.productTypes -contains 'appliance' -and -not $_.isBoundToConfigTemplate })
         } catch { Write-Warning "Could not read networks: $_" }
         if (-not $hubs) { Write-Host 'No MX networks found that could act as hub.' -ForegroundColor Yellow; continue }
@@ -1592,7 +1665,9 @@ function Invoke-PlanItem($It) {
             Invoke-Meraki -Method PUT -Path "/organizations/$org/loginSecurity" -Body $body | Out-Null
         }
         'TemplateCreate' {
-            $existing = @(Invoke-Meraki -Path "/organizations/$org/configTemplates") | Where-Object { $_.name -eq $d.Name } | Select-Object -First 1
+            $ck = "templates|$org"
+            if (-not $script:Cache.ContainsKey($ck)) { $script:Cache[$ck] = @(Invoke-Meraki -Path "/organizations/$org/configTemplates") }
+            $existing = @($script:Cache[$ck]) | Where-Object { $_.name -eq $d.Name } | Select-Object -First 1
             if ($existing) {
                 $script:Ctx["tpl:$($d.Type)"] = $existing.id
                 $It.OldValue = 'exists'
@@ -1600,13 +1675,19 @@ function Invoke-PlanItem($It) {
             } else {
                 $new = Invoke-Meraki -Method POST -Path "/organizations/$org/configTemplates" -Body @{ name = $d.Name; timeZone = $d.TimeZone }
                 $script:Ctx["tpl:$($d.Type)"] = $new.id
+                $script:Cache.Remove($ck)
                 $It.Note = "id $($new.id)"
             }
         }
         'SsidUpdate' {
             $tpl = $script:Ctx['tpl:MR']
-            try { $It.OldValue = (Invoke-Meraki -Path "/networks/$tpl/wireless/ssids/$($d.Number)").name } catch {}
+            try {
+                $ck = "ssids|$tpl"
+                if (-not $script:Cache.ContainsKey($ck)) { $script:Cache[$ck] = @(Invoke-Meraki -Path "/networks/$tpl/wireless/ssids") }
+                $It.OldValue = (@($script:Cache[$ck]) | Where-Object { "$($_.number)" -eq "$($d.Number)" } | Select-Object -First 1).name
+            } catch {}
             Invoke-Meraki -Method PUT -Path "/networks/$tpl/wireless/ssids/$($d.Number)" -Body (New-SsidBody $d.Ssid) | Out-Null
+            $script:Cache.Remove("ssids|$tpl")
         }
         'RfCreate' {
             $tpl  = $script:Ctx['tpl:MR']
@@ -1635,7 +1716,7 @@ function Invoke-PlanItem($It) {
                 Invoke-Meraki -Method PUT -Path "/networks/$tpl/wireless/rfProfiles/$id" -Body @{ $flag = $true } | Out-Null
             } catch {
                 $script:Followups += "RF profile '$($d.Name)' could NOT be set as $($d.Kind.ToLower()) default via the API. Set it in Dashboard " +
-                    "(template > Wireless > Radio settings > RF profiles), or assign it to the APs later with Meraki-RfProfileTool.ps1 option [2]."
+                    "(template > Wireless > Radio settings > RF profiles), or assign it to the APs later with Meraki-RfProfileTool-v2.ps1 option [2]."
                 throw
             }
             try {
@@ -1699,14 +1780,20 @@ function Invoke-PlanItem($It) {
             $tpl  = $script:Ctx['tpl:MX']
             $body = New-VlanBody $d
             $existing = $null
-            try { $existing = Invoke-Meraki -Path "/networks/$tpl/appliance/vlans/$($d.Id)" } catch {}
+            $ck = "vlans|$tpl"
+            try {
+                if (-not $script:Cache.ContainsKey($ck)) { $script:Cache[$ck] = @(Invoke-Meraki -Path "/networks/$tpl/appliance/vlans") }
+                $existing = @($script:Cache[$ck]) | Where-Object { "$($_.id)" -eq "$($d.Id)" } | Select-Object -First 1
+            } catch {}
             if ($existing) {
                 $It.OldValue = Get-Summary $existing @('name', 'subnet', 'applianceIp')
                 Invoke-Meraki -Method PUT -Path "/networks/$tpl/appliance/vlans/$($d.Id)" -Body $body | Out-Null
+                $script:Cache.Remove($ck)
                 $It.Note = 'existing VLAN updated'
             } else {
                 $body.id = "$($d.Id)"
                 Invoke-Meraki -Method POST -Path "/networks/$tpl/appliance/vlans" -Body $body | Out-Null
+                $script:Cache.Remove($ck)
             }
         }
         'L3Firewall' {
@@ -1758,11 +1845,13 @@ function Invoke-PlanItem($It) {
             if (@($nw.Tags).Count) { $body.tags = @($nw.Tags) }
             $new = Invoke-Meraki -Method POST -Path "/organizations/$org/networks" -Body $body
             $script:Ctx["net:$($d.Name)"] = $new.id
+            $script:Cache.Remove("networks|$org")
             $It.Note = "id $($new.id)"
         }
         'NetworkBind' {
             $netId = $script:Ctx["net:$($d.Name)"]
             Invoke-Meraki -Method POST -Path "/networks/$netId/bind" -Body @{ configTemplateId = $script:Ctx["tpl:$($d.Type)"] } | Out-Null
+            $script:Cache.Remove("networks|$org")   # isBoundToConfigTemplate changed
         }
         'InventoryClaim' {
             $body = [ordered]@{}
@@ -1833,7 +1922,7 @@ function Write-DeployLog([object[]]$Plan) {
             NewValue  = $_.NewValue
             Result    = if ($_.Result) { $_.Result } else { 'Not run' }
         }
-    } | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    } | ConvertTo-SafeCsvRow | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
     return $path
 }
 
@@ -1966,6 +2055,7 @@ if ($script:Orgs.Count -eq 0) {
     Write-Host 'This key has no organizations yet. You can still try to create a new one.' -ForegroundColor Yellow
 }
 
+try {
 while ($true) {
     Write-Host "`n------------- Main menu -------------" -ForegroundColor Cyan
     if ($script:Loaded) { Write-Host "  Loaded answers: $($script:Loaded.Org.Name) (saved $($script:Loaded.SavedAt))" }
@@ -1986,6 +2076,11 @@ while ($true) {
     } catch {
         Write-Host "Error: $_" -ForegroundColor Red
     }
+}
+} finally {
+    $script:Headers = $null
+    $script:Secrets = $null
+    $script:Cache   = @{}
 }
 
 #endregion

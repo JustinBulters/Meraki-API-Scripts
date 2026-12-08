@@ -1,4 +1,3 @@
-| [`Meraki-RfProfileTool-v2.ps1`](scripts/Meraki-RfProfileTool-v2.ps1) | Faster version of the RF profile tool: reads all AP RF profiles with one org-wide call and runs lookups and changes in parallel (`-MaxParallel`). Same menus and logs. |
 # Meraki API Scripts
 
 PowerShell scripts for the Cisco Meraki Dashboard API.
@@ -33,7 +32,8 @@ Every script is menu-driven:
 
 | Script | What it does |
 |---|---|
-| [`Meraki-RfProfileTool.ps1`](scripts/Meraki-RfProfileTool.ps1) | Reports which RF profile every AP uses. Assigns a template RF profile to all APs in its bound networks, and copies RF profiles between organizations, templates and networks. |
+| [`Meraki-RfProfileTool.ps1`](scripts/Meraki-RfProfileTool.ps1) | Reports which RF profile every AP uses. Assigns a template RF profile to all APs in its bound networks, and copies RF profiles between organizations, templates and networks. Legacy: use v2 below. |
+| [`Meraki-RfProfileTool-v2.ps1`](scripts/Meraki-RfProfileTool-v2.ps1) | Faster version of the RF profile tool: reads all AP RF profiles with one org-wide call and runs lookups and changes in parallel (`-MaxParallel`). Same menus and logs. |
 | [`Meraki-SsidTool.ps1`](scripts/Meraki-SsidTool.ps1) | Views SSIDs. Copies SSIDs between networks, templates and organizations. Changes a PSK, or turns an SSID on or off, across many networks. |
 | [`Meraki-ApNamingTool.ps1`](scripts/Meraki-ApNamingTool.ps1) | Bulk-renames and re-tags devices from a CSV or a naming pattern (`{network}-AP-{nr:2}`), and adds or removes tags. |
 
@@ -56,6 +56,13 @@ Every script is menu-driven:
 | [`Meraki-ConfigBackup.ps1`](scripts/Meraki-ConfigBackup.ps1) | Backs up network and template configuration to JSON. Compares two backups, or two live networks. |
 
 Security appliance (MX) scripts are planned in [PLAN.md](PLAN.md).
+
+### Speed
+
+The scripts use org-wide API calls where Meraki offers them. Where a call per network, switch or
+port is unavoidable, the scripts that need it run those calls in parallel. Set how many run at once
+with `-MaxParallel` (1-16, default 6). Lower it if you see many "429 Too Many Requests" retries.
+Rate-limit (429) responses are retried automatically, honouring Meraki's `Retry-After` header.
 
 ## Getting started
 
@@ -118,7 +125,9 @@ The scripts parse on PowerShell 5.1 and 7, but most have not been run against a 
 | `Meraki-WirelessHealthReport.ps1` | Not yet |
 | `Meraki-OutdoorApReport.ps1` | Not yet |
 | `Meraki-PoeReport.ps1` | Not yet |
+| `Meraki-SnmpReport.ps1` | Not yet |
 | `Meraki-RfProfileTool.ps1` | Not yet |
+| `Meraki-RfProfileTool-v2.ps1` | Not yet |
 | `Meraki-SsidTool.ps1` | Not yet |
 | `Meraki-ApNamingTool.ps1` | Not yet |
 | `Meraki-SwitchPortTool.ps1` | Not yet |

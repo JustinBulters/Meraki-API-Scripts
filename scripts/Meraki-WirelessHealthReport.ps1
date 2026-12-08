@@ -33,16 +33,34 @@
 
     Works on Windows PowerShell 5.1 and PowerShell 7+.
 
+    Faster:
+      - Per-network connection statistics and the per-AP RF profile fallback (network/template
+        RF profiles and AP radio settings) run in parallel (runspace pool, see -MaxParallel).
+      - The network list is cached per organization for the session.
+
+.PARAMETER MaxParallel
+    Number of API calls in flight at once. Meraki allows ~10 requests/second per
+    organization; the default of 6 stays close to that. Lower it if you see many 429 retries.
+
 .EXAMPLE
     .\Meraki-WirelessHealthReport.ps1
+
+.EXAMPLE
+    .\Meraki-WirelessHealthReport.ps1 -MaxParallel 4
 #>
+param(
+    [ValidateRange(1, 16)][int]$MaxParallel = 6
+)
 
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol       = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::DefaultConnectionLimit = 32     # 5.1 default is 2 per host
+[Net.ServicePointManager]::Expect100Continue      = $false
 
-$script:BaseUrl = 'https://api.meraki.com/api/v1'
-$script:Headers = $null
-$script:Cache   = @{}
+$script:BaseUrl     = 'https://api.meraki.com/api/v1'
+$script:Headers     = $null
+$script:MaxParallel = $MaxParallel
+$script:Cache       = @{}   # report rows ("scope|span|rf") and "networks|<orgId>" -> network list
 
 #region ================= Helpers =================
 
@@ -54,62 +72,191 @@ function Invoke-Meraki {
         [switch]$AllPages,
         [hashtable]$Headers   # optional: use another API key (e.g. target org in a copy)
     )
+    # Invoke-WebRequest draws its own progress bar, which makes it very slow on 5.1
+    $ProgressPreference = 'SilentlyContinue'
+
     $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
     $uri = if ($Path -like 'http*') { $Path } else { "$script:BaseUrl$Path" }
-    $results = @()
+    $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 10 } else { $null }
+    $results = New-Object System.Collections.Generic.List[object]
     do {
-        $attempt = 0
+        $attempt   = 0
+        $redirects = 0
         while ($true) {
-            try {
-                $params = @{
-                    Uri             = $uri
-                    Method          = $Method
-                    Headers         = $useHeaders
-                    UseBasicParsing = $true
-                    ErrorAction     = 'Stop'
-                }
-                if ($PSVersionTable.PSVersion.Major -ge 7) {
-                    $params.PreserveAuthorizationOnRedirect = $true
-                }
-                if ($null -ne $Body) {
-                    $params.Body        = ($Body | ConvertTo-Json -Depth 10)
-                    $params.ContentType = 'application/json'
-                }
-                $resp = Invoke-WebRequest @params
-                break
+            # The API key is only ever sent over https to a Meraki host
+            # (pagination links and redirects come from the response, so check every hop).
+            $u = [uri]$uri
+            if ($u.Scheme -ne 'https' -or $u.Host -notmatch '(^|\.)meraki\.(com|cn|ca)$') {
+                throw "$Method refused: will not send the API key to $($u.Scheme)://$($u.Host)"
             }
-            catch {
-                $status = $null
-                $detail = $_.ErrorDetails.Message
-                $r = $_.Exception.Response
-                if ($r) { $status = [int]$r.StatusCode }
-                # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
-                if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
-                    try {
-                        $stream = $r.GetResponseStream()
-                        if ($stream.CanSeek) { $stream.Position = 0 }
-                        $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
-                    } catch {}
-                }
-                if ($status -eq 429 -and $attempt -lt 6) {
-                    $attempt++
-                    Start-Sleep -Seconds ([math]::Pow(2, $attempt))
-                    continue
-                }
-                $msg = if ($detail) { $detail } else { $_.Exception.Message }
-                throw "$Method $uri failed ($status): $msg"
+            $params = @{
+                Uri                = $uri
+                Method             = $Method
+                Headers            = $useHeaders
+                UseBasicParsing    = $true
+                MaximumRedirection = 0               # redirects are followed below, after the host check
+                ErrorAction        = 'SilentlyContinue'  # 5.1 only returns a 3xx response this way
+                ErrorVariable      = 'iwrError'
             }
+            if ($null -ne $json) {
+                $params.Body        = $json
+                $params.ContentType = 'application/json'
+            }
+            $iwrError = $null
+            $resp     = $null
+            # HTTP 4xx/5xx are terminating errors; 3xx (5.1) is a non-terminating one with a response
+            try { $resp = Invoke-WebRequest @params } catch { $iwrError = @($_) }
+
+            $status   = $null
+            $location = $null
+            $detail   = $null
+            $errMsg   = $null
+            if ($resp -and -not $iwrError) {
+                $status = [int]$resp.StatusCode
+                if ($status -ge 300 -and $status -lt 400) { $location = [string]($resp.Headers['Location'] | Select-Object -First 1) }
+            } else {
+                $err = if ($iwrError) { $iwrError[0] } else { $null }
+                $r = if ($err) { $err.Exception.Response } else { $null }
+                if ($resp -and -not $r) { $status = [int]$resp.StatusCode }
+                if ($r) { try { $status = [int]$r.StatusCode } catch {} }
+                if ($status -ge 300 -and $status -lt 400) {
+                    if ($resp) { $location = [string]($resp.Headers['Location'] | Select-Object -First 1) }
+                    elseif ($r -is [System.Net.HttpWebResponse]) { $location = $r.Headers['Location'] }
+                    elseif ($r -and $r.Headers.Location) { $location = [string]$r.Headers.Location }
+                }
+                if (-not $location) {
+                    $detail = if ($err) { $err.ErrorDetails.Message } else { $null }
+                    # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
+                    if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
+                        try {
+                            $stream = $r.GetResponseStream()
+                            if ($stream.CanSeek) { $stream.Position = 0 }
+                            $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
+                        } catch {}
+                    }
+                    $errMsg = if ($detail) { $detail } elseif ($err) { $err.Exception.Message } else { 'No response' }
+                }
+            }
+
+            if ($location) {
+                if (++$redirects -gt 5) { throw "$Method $uri failed: too many redirects" }
+                $uri = ([uri]::new([uri]$uri, $location)).AbsoluteUri   # host is checked at the top of the loop
+                continue
+            }
+            if ($status -eq 429 -and $attempt -lt 8) {
+                $attempt++
+                # Honour Meraki's Retry-After header, else back off exponentially
+                $wait = 0.0
+                try {
+                    if ($r -is [System.Net.HttpWebResponse]) {
+                        [void][double]::TryParse([string]$r.Headers['Retry-After'], [ref]$wait)
+                    } elseif ($r.Headers.RetryAfter -and $r.Headers.RetryAfter.Delta) {
+                        $wait = $r.Headers.RetryAfter.Delta.TotalSeconds
+                    }
+                } catch {}
+                if ($wait -le 0) { $wait = [math]::Min(30, [math]::Pow(2, $attempt)) }
+                # Jitter, so parallel workers don't all retry at the same moment
+                Start-Sleep -Milliseconds ([int]($wait * 1000) + (Get-Random -Minimum 50 -Maximum 750))
+                continue
+            }
+            if ($errMsg) { throw "$Method $uri failed ($status): $errMsg" }
+            break
         }
         $data = $null
         if ($resp.Content) { $data = $resp.Content | ConvertFrom-Json }
         if (-not $AllPages) { return $data }
-        $results += $data
+        foreach ($d in @($data)) { $results.Add($d) }
 
         $uri = $null
         $link = ($resp.Headers['Link']) -join ','
         if ($link -match '<([^>]+)>;\s*rel="?next"?') { $uri = $Matches[1] }
     } while ($uri)
+    return $results.ToArray()
+}
+
+function Invoke-MerakiParallel {
+    <#
+        Runs many Meraki calls concurrently in a runspace pool (works on 5.1 and 7+).
+        Requests: objects/hashtables with Key, Path and optional Method, Body, AllPages.
+        Returns a hashtable Key -> [pscustomobject]@{ Ok; Data; Error }.
+    #>
+    param(
+        [object[]]$Requests,
+        [hashtable]$Headers,
+        [string]$Activity = 'Calling Meraki API'
+    )
+    $results = @{}
+    if (-not $Requests -or $Requests.Count -eq 0) { return $results }
+
+    $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
+    $def        = ${function:Invoke-Meraki}.ToString()
+    $worker = {
+        param($Def, $BaseUrl, $Headers, $Method, $Path, $Body, $AllPages)
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference    = 'SilentlyContinue'
+        $script:BaseUrl = $BaseUrl
+        $script:Headers = $Headers
+        ${function:Invoke-Meraki} = [scriptblock]::Create($Def)
+        try {
+            [pscustomobject]@{ Ok = $true; Data = (Invoke-Meraki -Method $Method -Path $Path -Body $Body -AllPages:$AllPages); Error = $null }
+        } catch {
+            [pscustomobject]@{ Ok = $false; Data = $null; Error = "$_" }
+        }
+    }
+
+    $maxParallel = if ($script:MaxParallel) { $script:MaxParallel } else { 6 }
+    $pool = [runspacefactory]::CreateRunspacePool(1, [math]::Max(1, [math]::Min($maxParallel, $Requests.Count)))
+    $pool.Open()
+    $jobs = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($req in $Requests) {
+            $method = if ($req.Method) { $req.Method } else { 'GET' }
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($worker).AddArgument($def).AddArgument($script:BaseUrl).AddArgument($useHeaders).
+                AddArgument($method).AddArgument($req.Path).AddArgument($req.Body).AddArgument([bool]$req.AllPages)
+            $jobs.Add([pscustomobject]@{ Key = $req.Key; PS = $ps; Handle = $ps.BeginInvoke() })
+        }
+
+        $total = $jobs.Count
+        $done  = 0
+        foreach ($j in $jobs) {
+            $out = $j.PS.EndInvoke($j.Handle)
+            $results[$j.Key] = if ($out -and $out.Count -gt 0) { $out[0] } else {
+                $err = if ($j.PS.Streams.Error.Count) { "$($j.PS.Streams.Error[0])" } else { 'No result' }
+                [pscustomobject]@{ Ok = $false; Data = $null; Error = $err }
+            }
+            $j.PS.Dispose()
+            $j.PS = $null
+            $done++
+            if ($done -eq $total -or $done % 5 -eq 0) {
+                Write-Progress -Activity $Activity -Status "$done / $total" -PercentComplete (100 * $done / $total)
+            }
+        }
+    } finally {
+        foreach ($j in $jobs) { if ($j.PS) { try { $j.PS.Stop(); $j.PS.Dispose() } catch {} } }
+        $pool.Close()
+        $pool.Dispose()
+        Write-Progress -Activity $Activity -Completed
+    }
     return $results
+}
+
+function ConvertTo-SafeCsvRow {
+    # Guards CSV exports against formula injection: a text value starting with = + - @ TAB or CR
+    # (e.g. a device named '=HYPERLINK(...)') gets a leading ' so Excel shows it as text.
+    # Use: $rows | ConvertTo-SafeCsvRow | Export-Csv ...
+    param([Parameter(ValueFromPipeline = $true)][object]$InputObject)
+    process {
+        if ($null -eq $InputObject) { return }
+        $o = [ordered]@{}
+        foreach ($p in $InputObject.PSObject.Properties) {
+            $v = $p.Value
+            if ($v -is [string] -and $v -match '^[=+\-@\t\r]' -and $v -notmatch '^-?\d+([.,]\d+)?$') { $v = "'" + $v }
+            $o[$p.Name] = $v
+        }
+        [pscustomobject]$o
+    }
 }
 
 function Select-FromMenu {
@@ -213,20 +360,33 @@ function Expand-Items([object[]]$Pages) {
     }
 }
 
-function Get-RfProfileNamesFallback([object]$Net, [hashtable]$TplCache) {
-    $names = @{}
-    $profiles = @()
-    try { $profiles = @(Invoke-Meraki -Path "/networks/$($Net.id)/wireless/rfProfiles") } catch {}
-    if ($Net.configTemplateId) {
-        $tid = $Net.configTemplateId
-        if (-not $TplCache.ContainsKey($tid)) {
-            try { $TplCache[$tid] = @(Invoke-Meraki -Path "/networks/$tid/wireless/rfProfiles") }
-            catch { $TplCache[$tid] = @() }
-        }
-        $profiles += $TplCache[$tid]
+function Get-OrgNetworks([string]$OrgId) {
+    # Cached per org for the session (read-only script, so the list cannot go stale through our own changes)
+    $k = "networks|$OrgId"
+    if (-not $script:Cache.ContainsKey($k)) {
+        $script:Cache[$k] = @(Invoke-Meraki -Path "/organizations/$OrgId/networks?perPage=1000" -AllPages)
     }
-    foreach ($p in $profiles) { $names[$p.id] = $p.name }
-    return $names
+    return $script:Cache[$k]
+}
+
+function Get-RfProfileNamesFallback([object[]]$Aps, [hashtable]$NetObj) {
+    # networkId -> (profileId -> name), from the network's and its template's RF profiles (parallel)
+    $netIds = @($Aps | ForEach-Object { $_.networkId } | Where-Object { $_ -and $NetObj.ContainsKey($_) } | Sort-Object -Unique)
+    $tplIds = @($netIds | ForEach-Object { $NetObj[$_].configTemplateId } | Where-Object { $_ } | Sort-Object -Unique)
+    $ids = @(@($netIds) + @($tplIds) | Sort-Object -Unique)
+    $res = Invoke-MerakiParallel -Activity 'Reading RF profiles' -Requests @(
+        $ids | ForEach-Object { @{ Key = $_; Path = "/networks/$_/wireless/rfProfiles" } })
+    $namesByNet = @{}
+    foreach ($nid in $netIds) {
+        $profiles = @()
+        foreach ($id in @($nid, $NetObj[$nid].configTemplateId)) {
+            if ($id -and $res[$id] -and $res[$id].Ok) { $profiles += @($res[$id].Data | Where-Object { $_ }) }
+        }
+        $names = @{}
+        foreach ($pr in $profiles) { $names[$pr.id] = $pr.name }
+        $namesByNet[$nid] = $names
+    }
+    return $namesByNet
 }
 
 function Get-OrgHealthRows([object]$Org, [int]$Timespan, [bool]$WithRf) {
@@ -235,9 +395,7 @@ function Get-OrgHealthRows([object]$Org, [int]$Timespan, [bool]$WithRf) {
 
     $netName = @{}
     $netObj  = @{}
-    Invoke-Meraki -Path "/organizations/$orgId/networks?perPage=1000" -AllPages | ForEach-Object {
-        $netName[$_.id] = $_.name; $netObj[$_.id] = $_
-    }
+    foreach ($n in (Get-OrgNetworks $orgId)) { $netName[$n.id] = $n.name; $netObj[$n.id] = $n }
 
     # APs + status
     Write-Host '  Reading AP status...' -ForegroundColor DarkGray
@@ -257,24 +415,18 @@ function Get-OrgHealthRows([object]$Org, [int]$Timespan, [bool]$WithRf) {
             $ok = $true
         } catch { Write-Warning "RF profile assignments (org-wide) failed, reading per AP instead: $_" }
         if (-not $ok) {
-            $tplCache = @{}
-            $namesByNet = @{}
-            $i = 0
+            $namesByNet = Get-RfProfileNamesFallback $aps $netObj
+            $radio = Invoke-MerakiParallel -Activity 'Reading AP radio settings' -Requests @(
+                $aps | ForEach-Object { @{ Key = $_.serial; Path = "/devices/$($_.serial)/wireless/radio/settings" } })
             foreach ($ap in $aps) {
-                $i++
-                Write-Progress -Activity 'Reading AP radio settings' -Status $ap.serial -PercentComplete (100 * $i / [math]::Max(1, $aps.Count))
-                if (-not $namesByNet.ContainsKey($ap.networkId) -and $netObj.ContainsKey($ap.networkId)) {
-                    $namesByNet[$ap.networkId] = Get-RfProfileNamesFallback $netObj[$ap.networkId] $tplCache
-                }
-                try {
-                    $rfId = (Invoke-Meraki -Path "/devices/$($ap.serial)/wireless/radio/settings").rfProfileId
-                    if ($rfId) {
-                        $nm = $namesByNet[$ap.networkId]
-                        $rfBySerial[$ap.serial] = if ($nm -and $nm.ContainsKey($rfId)) { $nm[$rfId] } else { "Unknown ($rfId)" }
-                    } else { $rfBySerial[$ap.serial] = 'Default (inherited)' }
-                } catch { $rfBySerial[$ap.serial] = '' }
+                $r = $radio[$ap.serial]
+                if (-not $r -or -not $r.Ok) { $rfBySerial[$ap.serial] = ''; continue }
+                $rfId = $r.Data.rfProfileId
+                if ($rfId) {
+                    $nm = $namesByNet[$ap.networkId]
+                    $rfBySerial[$ap.serial] = if ($nm -and $nm.ContainsKey($rfId)) { $nm[$rfId] } else { "Unknown ($rfId)" }
+                } else { $rfBySerial[$ap.serial] = 'Default (inherited)' }
             }
-            Write-Progress -Activity 'Reading AP radio settings' -Completed
         }
     }
 
@@ -297,16 +449,16 @@ function Get-OrgHealthRows([object]$Org, [int]$Timespan, [bool]$WithRf) {
     # Connection statistics, one request per network that has APs
     $stats = @{}
     $netIds = @($aps | Select-Object -ExpandProperty networkId -Unique)
-    $i = 0
+    $statRes = Invoke-MerakiParallel -Activity 'Reading connection statistics' -Requests @(
+        $netIds | ForEach-Object { @{ Key = $_; Path = "/networks/$_/wireless/devices/connectionStats?timespan=$Timespan" } })
     foreach ($nid in $netIds) {
-        $i++
-        Write-Progress -Activity 'Reading connection statistics' -Status $netName[$nid] -PercentComplete (100 * $i / [math]::Max(1, $netIds.Count))
-        try {
-            Invoke-Meraki -Path "/networks/$nid/wireless/devices/connectionStats?timespan=$Timespan" |
-                ForEach-Object { $stats[$_.serial] = $_.connectionStats }
-        } catch { Write-Warning "Connection statistics of '$($netName[$nid])': $_" }
+        $r = $statRes[$nid]
+        if ($r -and $r.Ok) {
+            foreach ($d in @($r.Data)) { if ($d) { $stats[$d.serial] = $d.connectionStats } }
+        } else {
+            Write-Warning "Connection statistics of '$($netName[$nid])': $(if ($r) { $r.Error } else { 'No result' })"
+        }
     }
-    Write-Progress -Activity 'Reading connection statistics' -Completed
 
     foreach ($ap in $aps) {
         $u = @{ '2.4' = $null; '5' = $null; '6' = $null }
@@ -377,7 +529,7 @@ function Get-HealthData([object[]]$OrgList, [string]$ScopeName) {
 function Export-HealthCsv([object[]]$Rows, [string]$Topic, [string]$ScopeName) {
     if (Read-YesNo 'Export this report to CSV?') {
         $path = Join-Path (Get-Location) ("{0}_{1}_{2:yyyyMMdd-HHmmss}.csv" -f $Topic, (Get-SafeName $ScopeName), (Get-Date))
-        $Rows | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+        $Rows | ConvertTo-SafeCsvRow | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
         Write-Host "Saved to $path" -ForegroundColor Green
     }
 }
@@ -442,28 +594,32 @@ function Select-Scope {
 $scope = Select-Scope
 Write-Host "Scope: $($scope.Name)" -ForegroundColor Green
 
-while ($true) {
-    Write-Host "`n------------- Main menu -------------" -ForegroundColor Cyan
-    Write-Host "  Scope: $($scope.Name)   (everything below is read-only)"
-    Write-Host '  [1] Full report (read-only)'
-    Write-Host '  [2] Worst 20 APs by channel utilization (read-only)'
-    Write-Host '  [3] APs with the most connection failures (read-only)'
-    if ($orgs.Count -gt 1) { Write-Host '  [O] Switch organization' }
-    Write-Host '  [Q] Quit'
-    $choice = Read-Host 'Choice'
+try {
+    while ($true) {
+        Write-Host "`n------------- Main menu -------------" -ForegroundColor Cyan
+        Write-Host "  Scope: $($scope.Name)   (everything below is read-only)"
+        Write-Host '  [1] Full report (read-only)'
+        Write-Host '  [2] Worst 20 APs by channel utilization (read-only)'
+        Write-Host '  [3] APs with the most connection failures (read-only)'
+        if ($orgs.Count -gt 1) { Write-Host '  [O] Switch organization' }
+        Write-Host '  [Q] Quit'
+        $choice = Read-Host 'Choice'
 
-    try {
-        switch -Regex ($choice) {
-            '^1$'    { Show-FullReport $scope.Orgs $scope.Name }
-            '^2$'    { Show-WorstUtilization $scope.Orgs $scope.Name }
-            '^3$'    { Show-MostFailures $scope.Orgs $scope.Name }
-            '^[oO]$' { if ($orgs.Count -gt 1) { $scope = Select-Scope } }
-            '^[qQ]$' { $script:Headers = $null; Write-Host 'Bye.'; return }
-            default  { Write-Host 'Invalid choice.' -ForegroundColor Yellow }
+        try {
+            switch -Regex ($choice) {
+                '^1$'    { Show-FullReport $scope.Orgs $scope.Name }
+                '^2$'    { Show-WorstUtilization $scope.Orgs $scope.Name }
+                '^3$'    { Show-MostFailures $scope.Orgs $scope.Name }
+                '^[oO]$' { if ($orgs.Count -gt 1) { $scope = Select-Scope } }
+                '^[qQ]$' { $script:Headers = $null; Write-Host 'Bye.'; return }
+                default  { Write-Host 'Invalid choice.' -ForegroundColor Yellow }
+            }
+        } catch {
+            Write-Host "Error: $_" -ForegroundColor Red
         }
-    } catch {
-        Write-Host "Error: $_" -ForegroundColor Red
     }
+} finally {
+    $script:Headers = $null
 }
 
 #endregion

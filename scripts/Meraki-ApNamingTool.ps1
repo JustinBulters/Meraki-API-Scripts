@@ -29,15 +29,36 @@
 
     Works on Windows PowerShell 5.1 and PowerShell 7+.
 
+    Faster:
+      - The device updates (PUT /devices/{serial}) run in parallel (runspace pool, see
+        -MaxParallel); the change log keeps the plan order.
+      - The network list is cached per organization for the session (devices are always
+        re-read, because they change after a rename).
+      - Network/device grouping uses a hashtable instead of a nested loop.
+
+.PARAMETER MaxParallel
+    Number of API calls in flight at once. Meraki allows ~10 requests/second per
+    organization; the default of 6 stays close to that. Lower it if you see many 429 retries.
+
 .EXAMPLE
     .\Meraki-ApNamingTool.ps1
+
+.EXAMPLE
+    .\Meraki-ApNamingTool.ps1 -MaxParallel 4
 #>
+param(
+    [ValidateRange(1, 16)][int]$MaxParallel = 6
+)
 
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol       = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::DefaultConnectionLimit = 32     # 5.1 default is 2 per host
+[Net.ServicePointManager]::Expect100Continue      = $false
 
-$script:BaseUrl = 'https://api.meraki.com/api/v1'
-$script:Headers = $null
+$script:BaseUrl     = 'https://api.meraki.com/api/v1'
+$script:Headers     = $null
+$script:MaxParallel = $MaxParallel
+$script:Cache       = @{}   # "networks|<orgId>" -> network list, for the current session
 
 #region ================= Helpers =================
 
@@ -49,62 +70,191 @@ function Invoke-Meraki {
         [switch]$AllPages,
         [hashtable]$Headers   # optional: use another API key (e.g. target org in a copy)
     )
+    # Invoke-WebRequest draws its own progress bar, which makes it very slow on 5.1
+    $ProgressPreference = 'SilentlyContinue'
+
     $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
     $uri = if ($Path -like 'http*') { $Path } else { "$script:BaseUrl$Path" }
-    $results = @()
+    $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 10 } else { $null }
+    $results = New-Object System.Collections.Generic.List[object]
     do {
-        $attempt = 0
+        $attempt   = 0
+        $redirects = 0
         while ($true) {
-            try {
-                $params = @{
-                    Uri             = $uri
-                    Method          = $Method
-                    Headers         = $useHeaders
-                    UseBasicParsing = $true
-                    ErrorAction     = 'Stop'
-                }
-                if ($PSVersionTable.PSVersion.Major -ge 7) {
-                    $params.PreserveAuthorizationOnRedirect = $true
-                }
-                if ($null -ne $Body) {
-                    $params.Body        = ($Body | ConvertTo-Json -Depth 10)
-                    $params.ContentType = 'application/json'
-                }
-                $resp = Invoke-WebRequest @params
-                break
+            # The API key is only ever sent over https to a Meraki host
+            # (pagination links and redirects come from the response, so check every hop).
+            $u = [uri]$uri
+            if ($u.Scheme -ne 'https' -or $u.Host -notmatch '(^|\.)meraki\.(com|cn|ca)$') {
+                throw "$Method refused: will not send the API key to $($u.Scheme)://$($u.Host)"
             }
-            catch {
-                $status = $null
-                $detail = $_.ErrorDetails.Message
-                $r = $_.Exception.Response
-                if ($r) { $status = [int]$r.StatusCode }
-                # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
-                if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
-                    try {
-                        $stream = $r.GetResponseStream()
-                        if ($stream.CanSeek) { $stream.Position = 0 }
-                        $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
-                    } catch {}
-                }
-                if ($status -eq 429 -and $attempt -lt 6) {
-                    $attempt++
-                    Start-Sleep -Seconds ([math]::Pow(2, $attempt))
-                    continue
-                }
-                $msg = if ($detail) { $detail } else { $_.Exception.Message }
-                throw "$Method $uri failed ($status): $msg"
+            $params = @{
+                Uri                = $uri
+                Method             = $Method
+                Headers            = $useHeaders
+                UseBasicParsing    = $true
+                MaximumRedirection = 0               # redirects are followed below, after the host check
+                ErrorAction        = 'SilentlyContinue'  # 5.1 only returns a 3xx response this way
+                ErrorVariable      = 'iwrError'
             }
+            if ($null -ne $json) {
+                $params.Body        = $json
+                $params.ContentType = 'application/json'
+            }
+            $iwrError = $null
+            $resp     = $null
+            # HTTP 4xx/5xx are terminating errors; 3xx (5.1) is a non-terminating one with a response
+            try { $resp = Invoke-WebRequest @params } catch { $iwrError = @($_) }
+
+            $status   = $null
+            $location = $null
+            $detail   = $null
+            $errMsg   = $null
+            if ($resp -and -not $iwrError) {
+                $status = [int]$resp.StatusCode
+                if ($status -ge 300 -and $status -lt 400) { $location = [string]($resp.Headers['Location'] | Select-Object -First 1) }
+            } else {
+                $err = if ($iwrError) { $iwrError[0] } else { $null }
+                $r = if ($err) { $err.Exception.Response } else { $null }
+                if ($resp -and -not $r) { $status = [int]$resp.StatusCode }
+                if ($r) { try { $status = [int]$r.StatusCode } catch {} }
+                if ($status -ge 300 -and $status -lt 400) {
+                    if ($resp) { $location = [string]($resp.Headers['Location'] | Select-Object -First 1) }
+                    elseif ($r -is [System.Net.HttpWebResponse]) { $location = $r.Headers['Location'] }
+                    elseif ($r -and $r.Headers.Location) { $location = [string]$r.Headers.Location }
+                }
+                if (-not $location) {
+                    $detail = if ($err) { $err.ErrorDetails.Message } else { $null }
+                    # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
+                    if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
+                        try {
+                            $stream = $r.GetResponseStream()
+                            if ($stream.CanSeek) { $stream.Position = 0 }
+                            $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
+                        } catch {}
+                    }
+                    $errMsg = if ($detail) { $detail } elseif ($err) { $err.Exception.Message } else { 'No response' }
+                }
+            }
+
+            if ($location) {
+                if (++$redirects -gt 5) { throw "$Method $uri failed: too many redirects" }
+                $uri = ([uri]::new([uri]$uri, $location)).AbsoluteUri   # host is checked at the top of the loop
+                continue
+            }
+            if ($status -eq 429 -and $attempt -lt 8) {
+                $attempt++
+                # Honour Meraki's Retry-After header, else back off exponentially
+                $wait = 0.0
+                try {
+                    if ($r -is [System.Net.HttpWebResponse]) {
+                        [void][double]::TryParse([string]$r.Headers['Retry-After'], [ref]$wait)
+                    } elseif ($r.Headers.RetryAfter -and $r.Headers.RetryAfter.Delta) {
+                        $wait = $r.Headers.RetryAfter.Delta.TotalSeconds
+                    }
+                } catch {}
+                if ($wait -le 0) { $wait = [math]::Min(30, [math]::Pow(2, $attempt)) }
+                # Jitter, so parallel workers don't all retry at the same moment
+                Start-Sleep -Milliseconds ([int]($wait * 1000) + (Get-Random -Minimum 50 -Maximum 750))
+                continue
+            }
+            if ($errMsg) { throw "$Method $uri failed ($status): $errMsg" }
+            break
         }
         $data = $null
         if ($resp.Content) { $data = $resp.Content | ConvertFrom-Json }
         if (-not $AllPages) { return $data }
-        $results += $data
+        foreach ($d in @($data)) { $results.Add($d) }
 
         $uri = $null
         $link = ($resp.Headers['Link']) -join ','
         if ($link -match '<([^>]+)>;\s*rel="?next"?') { $uri = $Matches[1] }
     } while ($uri)
+    return $results.ToArray()
+}
+
+function Invoke-MerakiParallel {
+    <#
+        Runs many Meraki calls concurrently in a runspace pool (works on 5.1 and 7+).
+        Requests: objects/hashtables with Key, Path and optional Method, Body, AllPages.
+        Returns a hashtable Key -> [pscustomobject]@{ Ok; Data; Error }.
+    #>
+    param(
+        [object[]]$Requests,
+        [hashtable]$Headers,
+        [string]$Activity = 'Calling Meraki API'
+    )
+    $results = @{}
+    if (-not $Requests -or $Requests.Count -eq 0) { return $results }
+
+    $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
+    $def        = ${function:Invoke-Meraki}.ToString()
+    $worker = {
+        param($Def, $BaseUrl, $Headers, $Method, $Path, $Body, $AllPages)
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference    = 'SilentlyContinue'
+        $script:BaseUrl = $BaseUrl
+        $script:Headers = $Headers
+        ${function:Invoke-Meraki} = [scriptblock]::Create($Def)
+        try {
+            [pscustomobject]@{ Ok = $true; Data = (Invoke-Meraki -Method $Method -Path $Path -Body $Body -AllPages:$AllPages); Error = $null }
+        } catch {
+            [pscustomobject]@{ Ok = $false; Data = $null; Error = "$_" }
+        }
+    }
+
+    $maxParallel = if ($script:MaxParallel) { $script:MaxParallel } else { 6 }
+    $pool = [runspacefactory]::CreateRunspacePool(1, [math]::Max(1, [math]::Min($maxParallel, $Requests.Count)))
+    $pool.Open()
+    $jobs = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($req in $Requests) {
+            $method = if ($req.Method) { $req.Method } else { 'GET' }
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($worker).AddArgument($def).AddArgument($script:BaseUrl).AddArgument($useHeaders).
+                AddArgument($method).AddArgument($req.Path).AddArgument($req.Body).AddArgument([bool]$req.AllPages)
+            $jobs.Add([pscustomobject]@{ Key = $req.Key; PS = $ps; Handle = $ps.BeginInvoke() })
+        }
+
+        $total = $jobs.Count
+        $done  = 0
+        foreach ($j in $jobs) {
+            $out = $j.PS.EndInvoke($j.Handle)
+            $results[$j.Key] = if ($out -and $out.Count -gt 0) { $out[0] } else {
+                $err = if ($j.PS.Streams.Error.Count) { "$($j.PS.Streams.Error[0])" } else { 'No result' }
+                [pscustomobject]@{ Ok = $false; Data = $null; Error = $err }
+            }
+            $j.PS.Dispose()
+            $j.PS = $null
+            $done++
+            if ($done -eq $total -or $done % 5 -eq 0) {
+                Write-Progress -Activity $Activity -Status "$done / $total" -PercentComplete (100 * $done / $total)
+            }
+        }
+    } finally {
+        foreach ($j in $jobs) { if ($j.PS) { try { $j.PS.Stop(); $j.PS.Dispose() } catch {} } }
+        $pool.Close()
+        $pool.Dispose()
+        Write-Progress -Activity $Activity -Completed
+    }
     return $results
+}
+
+function ConvertTo-SafeCsvRow {
+    # Guards CSV exports against formula injection: a text value starting with = + - @ TAB or CR
+    # (e.g. a device named '=HYPERLINK(...)') gets a leading ' so Excel shows it as text.
+    # Use: $rows | ConvertTo-SafeCsvRow | Export-Csv ...
+    param([Parameter(ValueFromPipeline = $true)][object]$InputObject)
+    process {
+        if ($null -eq $InputObject) { return }
+        $o = [ordered]@{}
+        foreach ($p in $InputObject.PSObject.Properties) {
+            $v = $p.Value
+            if ($v -is [string] -and $v -match '^[=+\-@\t\r]' -and $v -notmatch '^-?\d+([.,]\d+)?$') { $v = "'" + $v }
+            $o[$p.Name] = $v
+        }
+        [pscustomobject]$o
+    }
 }
 
 function Select-FromMenu {
@@ -201,7 +351,12 @@ function Connect-Meraki {
 function Get-SafeName([string]$Text) { ($Text -replace '[^A-Za-z0-9]+', '-').Trim('-') }
 
 function Get-OrgNetworks([string]$OrgId) {
-    @(Invoke-Meraki -Path "/organizations/$OrgId/networks?perPage=1000" -AllPages)
+    # Cached per org (networks are not changed by this script). Devices are NOT cached.
+    $k = "networks|$OrgId"
+    if (-not $script:Cache.ContainsKey($k)) {
+        $script:Cache[$k] = @(Invoke-Meraki -Path "/organizations/$OrgId/networks?perPage=1000" -AllPages)
+    }
+    return $script:Cache[$k]
 }
 
 function Get-OrgDevices([string]$OrgId, [bool]$WirelessOnly) {
@@ -231,14 +386,15 @@ function Select-Scope([object]$Org) {
 }
 
 function Select-NetworksWithDevices([hashtable]$Scope, [string]$Title) {
-    $ids = @($Scope.Devices | Select-Object -ExpandProperty networkId -Unique)
-    $netItems = @($ids | ForEach-Object {
+    $counts = @{}
+    foreach ($d in $Scope.Devices) { $counts[$d.networkId] = 1 + [int]$counts[$d.networkId] }
+    $netItems = @($counts.Keys | ForEach-Object {
         $id = $_
         $n = $Scope.NetById[$id]
         [pscustomobject]@{
             Id = $id
             Name = if ($n) { $n.name } else { $id }
-            Count = @($Scope.Devices | Where-Object { $_.networkId -eq $id }).Count
+            Count = $counts[$id]
         }
     } | Sort-Object Name)
     $sel = Select-MultipleFromMenu -Items $netItems -Title $Title -Label { param($n) "$($n.Name)  ($($n.Count) device(s))" }
@@ -248,32 +404,31 @@ function Select-NetworksWithDevices([hashtable]$Scope, [string]$Title) {
 function Write-ChangeLog([object[]]$Rows, [string]$OrgName) {
     $log = Join-Path (Get-Location) ("DeviceChangeLog_{0}_{1:yyyyMMdd-HHmmss}.csv" -f (Get-SafeName $OrgName), (Get-Date))
     $Rows | Select-Object Timestamp, Org, Target, Item, OldValue, NewValue, Result |
-        Export-Csv -Path $log -NoTypeInformation -Encoding UTF8
+        ConvertTo-SafeCsvRow | Export-Csv -Path $log -NoTypeInformation -Encoding UTF8
     Write-Host "Change log written to $log" -ForegroundColor Green
 }
 
 function Invoke-DeviceUpdates([object[]]$Plan, [string]$OrgName) {
     # Plan items: Serial, Network, Body (hashtable for PUT), Changes (array of @{Item;Old;New}), Result
-    $logRows = @()
-    $i = 0
+    $res = Invoke-MerakiParallel -Activity 'Updating devices' -Requests @(
+        $Plan | ForEach-Object { @{ Key = $_.Serial; Method = 'PUT'; Path = "/devices/$($_.Serial)"; Body = $_.Body } })
+    $logRows = New-Object System.Collections.Generic.List[object]
     foreach ($item in $Plan) {
-        $i++
-        Write-Progress -Activity 'Updating devices' -Status $item.Serial -PercentComplete (100 * $i / [math]::Max(1, $Plan.Count))
-        try {
-            Invoke-Meraki -Method PUT -Path "/devices/$($item.Serial)" -Body $item.Body | Out-Null
+        $r = $res[$item.Serial]
+        if ($r -and $r.Ok) {
             $item.Result = 'OK'
-        } catch {
-            $item.Result = "FAILED: $_"
-            Write-Warning "$($item.Serial): $_"
+        } else {
+            $why = if ($r) { $r.Error } else { 'No result' }
+            $item.Result = "FAILED: $why"
+            Write-Warning "$($item.Serial): $why"
         }
         foreach ($c in $item.Changes) {
-            $logRows += [pscustomobject]@{
+            $logRows.Add([pscustomobject]@{
                 Timestamp = (Get-Date).ToString('s'); Org = $OrgName; Target = "$($item.Network) / $($item.Serial)"
                 Item = $c.Item; OldValue = $c.Old; NewValue = $c.New; Result = $item.Result
-            }
+            })
         }
     }
-    Write-Progress -Activity 'Updating devices' -Completed
     $failed = @($Plan | Where-Object { $_.Result -like 'FAILED*' }).Count
     Write-Host "`nDone. Succeeded: $($Plan.Count - $failed)   Failed: $failed" -ForegroundColor $(if ($failed) { 'Yellow' } else { 'Green' })
     Write-ChangeLog $logRows $OrgName
@@ -303,7 +458,7 @@ function Export-DeviceTemplate([object]$Org) {
     Write-Host "$(@($rows).Count) device(s). Columns network, model and mac are for reference only and are ignored by the import." -ForegroundColor Cyan
 
     $path = Join-Path (Get-Location) ("DeviceNames_{0}_{1:yyyyMMdd-HHmmss}.csv" -f (Get-SafeName $Org.name), (Get-Date))
-    $rows | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $rows | ConvertTo-SafeCsvRow | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
     Write-Host "Saved to $path" -ForegroundColor Green
     Write-Host 'Edit name/tags/address/notes in this file and load it with option [2].' -ForegroundColor DarkGray
 }
@@ -318,6 +473,12 @@ function Import-DeviceCsv([object]$Org) {
     $path = $path.Trim('"').Trim()
     if (-not (Test-Path -LiteralPath $path)) { Write-Host "File not found: $path" -ForegroundColor Red; return }
     $csv = @(Import-Csv -LiteralPath $path)
+    # Undo the formula-injection guard that ConvertTo-SafeCsvRow added on export: '=... -> =...
+    foreach ($row in $csv) {
+        foreach ($prop in @($row.PSObject.Properties)) {
+            if ($prop.Value -is [string] -and $prop.Value -match "^'[=+\-@\t\r]") { $prop.Value = $prop.Value.Substring(1) }
+        }
+    }
     if (-not $csv) { Write-Host 'The CSV is empty.' -ForegroundColor Yellow; return }
     if (-not $csv[0].PSObject.Properties['serial']) {
         Write-Host "The CSV needs a 'serial' column (columns: serial,name,tags,address,notes)." -ForegroundColor Red; return
@@ -330,7 +491,7 @@ function Import-DeviceCsv([object]$Org) {
     $current = @{}
     Get-OrgDevices $Org.id $false | ForEach-Object { $current[$_.serial] = $_ }
 
-    $plan = @()
+    $plan = New-Object System.Collections.Generic.List[object]
     $skipped = @()
     foreach ($row in $csv) {
         $serial = "$($row.serial)".Trim()
@@ -365,17 +526,28 @@ function Import-DeviceCsv([object]$Org) {
         }
         if ($changes.Count -eq 0) { continue }
         $n = $netById[$dev.networkId]
-        $plan += [pscustomobject]@{
+        # Same serial twice in the CSV: merge into one plan item (updates run in parallel, one PUT per serial).
+        # A field set in both rows takes the value of the later row, as the old sequential code did.
+        $existing = $plan | Where-Object { $_.Serial -eq $serial } | Select-Object -First 1
+        if ($existing) {
+            foreach ($k in $body.Keys) { $existing.Body[$k] = $body[$k] }
+            $newItems = @($changes | ForEach-Object { $_['Item'] })
+            $merged = @($existing.Changes | Where-Object { $newItems -notcontains $_['Item'] }) + $changes
+            $existing.Changes = $merged
+            $existing.Fields  = (($merged | ForEach-Object { $_.Item }) -join ',')
+            continue
+        }
+        $plan.Add([pscustomobject]@{
             Serial = $serial; Network = if ($n) { $n.name } else { '' }
             Fields = (($changes | ForEach-Object { $_.Item }) -join ',')
             Body = $body; Changes = $changes; Result = ''
-        }
+        })
     }
 
     if ($skipped.Count -gt 0) {
         Write-Host "$($skipped.Count) serial(s) not found in this organization (skipped): $($skipped -join ', ')" -ForegroundColor Yellow
     }
-    if (-not $plan) { Write-Host 'No differences found, nothing to change.' -ForegroundColor Green; return }
+    if ($plan.Count -eq 0) { Write-Host 'No differences found, nothing to change.' -ForegroundColor Green; return }
 
     # Preview: one line per changed field
     $preview = foreach ($p in $plan) {
@@ -429,9 +601,14 @@ function Invoke-PatternRename([object]$Org) {
         $start = $n
     }
 
-    $plan = @()
+    $plan = New-Object System.Collections.Generic.List[object]
+    $devsByNet = @{}
+    foreach ($d in $scope.Devices) {
+        if (-not $devsByNet.ContainsKey($d.networkId)) { $devsByNet[$d.networkId] = New-Object System.Collections.Generic.List[object] }
+        $devsByNet[$d.networkId].Add($d)
+    }
     foreach ($net in $nets) {
-        $devs = @($scope.Devices | Where-Object { $_.networkId -eq $net.Id })
+        $devs = @($devsByNet[$net.Id])
         $devs = if ($order -eq 'Serial') { @($devs | Sort-Object serial) }
                 else { @($devs | Sort-Object @{ e = { if ($_.name) { $_.name } else { $_.serial } } }) }
         $nr = $start
@@ -439,16 +616,16 @@ function Invoke-PatternRename([object]$Org) {
             $new = Expand-NamePattern $pattern $net.Name "$($d.model)" $nr
             $nr++
             if ($new -ceq "$($d.name)") { continue }
-            $plan += [pscustomobject]@{
+            $plan.Add([pscustomobject]@{
                 Serial = $d.serial; Network = $net.Name; Model = $d.model
                 OldName = "$($d.name)"; NewName = $new
                 Body = @{ name = $new }
                 Changes = @(@{ Item = 'name'; Old = "$($d.name)"; New = $new })
                 Result = ''
-            }
+            })
         }
     }
-    if (-not $plan) { Write-Host 'All devices already have the target names, nothing to change.' -ForegroundColor Green; return }
+    if ($plan.Count -eq 0) { Write-Host 'All devices already have the target names, nothing to change.' -ForegroundColor Green; return }
 
     $dupes = @($plan | Group-Object Network, NewName | Where-Object Count -gt 1)
     if ($dupes) { Write-Host 'WARNING: some new names occur more than once in the same network.' -ForegroundColor Yellow }
@@ -490,7 +667,7 @@ function Invoke-TagChange([object]$Org) {
     if (-not $tag) { return }
     if ($tag -match '\s') { Write-Host 'A tag cannot contain spaces.' -ForegroundColor Yellow; return }
 
-    $plan = @()
+    $plan = New-Object System.Collections.Generic.List[object]
     foreach ($d in $devs) {
         $old = Get-TagList $d
         $has = $old -contains $tag
@@ -498,15 +675,15 @@ function Invoke-TagChange([object]$Org) {
         if ($mode -eq 'Remove' -and -not $has) { continue }
         $new = if ($mode -eq 'Add') { @($old + $tag) } else { @($old | Where-Object { $_ -ne $tag }) }
         $n = $scope.NetById[$d.networkId]
-        $plan += [pscustomobject]@{
+        $plan.Add([pscustomobject]@{
             Serial = $d.serial; Network = if ($n) { $n.name } else { '' }; Name = "$($d.name)"
             OldTags = ($old -join ' '); NewTags = ($new -join ' ')
             Body = @{ tags = @($new) }
             Changes = @(@{ Item = 'tags'; Old = ($old -join ' '); New = ($new -join ' ') })
             Result = ''
-        }
+        })
     }
-    if (-not $plan) { Write-Host 'Nothing to change.' -ForegroundColor Green; return }
+    if ($plan.Count -eq 0) { Write-Host 'Nothing to change.' -ForegroundColor Green; return }
 
     $plan | Sort-Object Network, Name | Format-Table Network, Name, Serial, OldTags, NewTags -AutoSize | Out-Host
     Write-Host "$mode tag '$tag': $($plan.Count) device(s) will be updated." -ForegroundColor Cyan
@@ -529,34 +706,38 @@ $org = if ($orgs.Count -eq 1) { $orgs[0] } else {
 }
 Write-Host "Organization: $($org.name)" -ForegroundColor Green
 
-while ($true) {
-    Write-Host "`n------------- Main menu -------------" -ForegroundColor Cyan
-    Write-Host "  Organization: $($org.name)"
-    Write-Host '  [1] Export (read-only)  - names/tags/address/notes to CSV (edit template)'
-    Write-Host '  [2] Import              - apply a CSV (serial,name,tags,address,notes)'
-    Write-Host '  [3] Pattern rename      - rename APs per network with a pattern'
-    Write-Host '  [4] Add/remove tag      - add or remove a tag on selected devices'
-    if ($orgs.Count -gt 1) { Write-Host '  [O] Switch organization' }
-    Write-Host '  [Q] Quit'
-    $choice = Read-Host 'Choice'
+try {
+    while ($true) {
+        Write-Host "`n------------- Main menu -------------" -ForegroundColor Cyan
+        Write-Host "  Organization: $($org.name)"
+        Write-Host '  [1] Export (read-only)  - names/tags/address/notes to CSV (edit template)'
+        Write-Host '  [2] Import              - apply a CSV (serial,name,tags,address,notes)'
+        Write-Host '  [3] Pattern rename      - rename APs per network with a pattern'
+        Write-Host '  [4] Add/remove tag      - add or remove a tag on selected devices'
+        if ($orgs.Count -gt 1) { Write-Host '  [O] Switch organization' }
+        Write-Host '  [Q] Quit'
+        $choice = Read-Host 'Choice'
 
-    try {
-        switch -Regex ($choice) {
-            '^1$'    { Export-DeviceTemplate $org }
-            '^2$'    { Import-DeviceCsv $org }
-            '^3$'    { Invoke-PatternRename $org }
-            '^4$'    { Invoke-TagChange $org }
-            '^[oO]$' {
-                if ($orgs.Count -gt 1) {
-                    $org = Select-FromMenu -Items $orgs -Title 'Select organization' -Label { param($o) "$($o.name)  ($($o.id))" }
+        try {
+            switch -Regex ($choice) {
+                '^1$'    { Export-DeviceTemplate $org }
+                '^2$'    { Import-DeviceCsv $org }
+                '^3$'    { Invoke-PatternRename $org }
+                '^4$'    { Invoke-TagChange $org }
+                '^[oO]$' {
+                    if ($orgs.Count -gt 1) {
+                        $org = Select-FromMenu -Items $orgs -Title 'Select organization' -Label { param($o) "$($o.name)  ($($o.id))" }
+                    }
                 }
+                '^[qQ]$' { $script:Headers = $null; Write-Host 'Bye.'; return }
+                default  { Write-Host 'Invalid choice.' -ForegroundColor Yellow }
             }
-            '^[qQ]$' { $script:Headers = $null; Write-Host 'Bye.'; return }
-            default  { Write-Host 'Invalid choice.' -ForegroundColor Yellow }
+        } catch {
+            Write-Host "Error: $_" -ForegroundColor Red
         }
-    } catch {
-        Write-Host "Error: $_" -ForegroundColor Red
     }
+} finally {
+    $script:Headers = $null
 }
 
 #endregion
