@@ -33,15 +33,37 @@
 
     Works on Windows PowerShell 5.1 and PowerShell 7+.
 
+    Faster:
+      - The alert settings and webhook servers of all networks/templates (report and copy
+        targets) are read in parallel (runspace pool, see -MaxParallel). Writes stay sequential.
+      - The network/template list is cached per organization for the session.
+
+    Security: webhook URLs often contain a secret token, so on screen and in the change log
+    only scheme://host/... is shown. The real URL is still used for the API calls.
+
+.PARAMETER MaxParallel
+    Number of API calls in flight at once. Meraki allows ~10 requests/second per
+    organization; the default of 6 stays close to that. Lower it if you see many 429 retries.
+
 .EXAMPLE
     .\Meraki-AlertSettingsCopy.ps1
+
+.EXAMPLE
+    .\Meraki-AlertSettingsCopy.ps1 -MaxParallel 4
 #>
+param(
+    [ValidateRange(1, 16)][int]$MaxParallel = 6
+)
 
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol       = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::DefaultConnectionLimit = 32     # 5.1 default is 2 per host
+[Net.ServicePointManager]::Expect100Continue      = $false
 
-$script:BaseUrl = 'https://api.meraki.com/api/v1'
-$script:Headers = $null
+$script:BaseUrl     = 'https://api.meraki.com/api/v1'
+$script:Headers     = $null
+$script:MaxParallel = $MaxParallel
+$script:Cache       = @{}   # "locations|<orgId>" -> templates + networks, for the current session
 
 #region ================= Helpers =================
 
@@ -53,62 +75,191 @@ function Invoke-Meraki {
         [switch]$AllPages,
         [hashtable]$Headers   # optional: use another API key (e.g. target org in a copy)
     )
+    # Invoke-WebRequest draws its own progress bar, which makes it very slow on 5.1
+    $ProgressPreference = 'SilentlyContinue'
+
     $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
     $uri = if ($Path -like 'http*') { $Path } else { "$script:BaseUrl$Path" }
-    $results = @()
+    $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 10 } else { $null }
+    $results = New-Object System.Collections.Generic.List[object]
     do {
-        $attempt = 0
+        $attempt   = 0
+        $redirects = 0
         while ($true) {
-            try {
-                $params = @{
-                    Uri             = $uri
-                    Method          = $Method
-                    Headers         = $useHeaders
-                    UseBasicParsing = $true
-                    ErrorAction     = 'Stop'
-                }
-                if ($PSVersionTable.PSVersion.Major -ge 7) {
-                    $params.PreserveAuthorizationOnRedirect = $true
-                }
-                if ($null -ne $Body) {
-                    $params.Body        = ($Body | ConvertTo-Json -Depth 10)
-                    $params.ContentType = 'application/json'
-                }
-                $resp = Invoke-WebRequest @params
-                break
+            # The API key is only ever sent over https to a Meraki host
+            # (pagination links and redirects come from the response, so check every hop).
+            $u = [uri]$uri
+            if ($u.Scheme -ne 'https' -or $u.Host -notmatch '(^|\.)meraki\.(com|cn|ca)$') {
+                throw "$Method refused: will not send the API key to $($u.Scheme)://$($u.Host)"
             }
-            catch {
-                $status = $null
-                $detail = $_.ErrorDetails.Message
-                $r = $_.Exception.Response
-                if ($r) { $status = [int]$r.StatusCode }
-                # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
-                if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
-                    try {
-                        $stream = $r.GetResponseStream()
-                        if ($stream.CanSeek) { $stream.Position = 0 }
-                        $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
-                    } catch {}
-                }
-                if ($status -eq 429 -and $attempt -lt 6) {
-                    $attempt++
-                    Start-Sleep -Seconds ([math]::Pow(2, $attempt))
-                    continue
-                }
-                $msg = if ($detail) { $detail } else { $_.Exception.Message }
-                throw "$Method $uri failed ($status): $msg"
+            $params = @{
+                Uri                = $uri
+                Method             = $Method
+                Headers            = $useHeaders
+                UseBasicParsing    = $true
+                MaximumRedirection = 0               # redirects are followed below, after the host check
+                ErrorAction        = 'SilentlyContinue'  # 5.1 only returns a 3xx response this way
+                ErrorVariable      = 'iwrError'
             }
+            if ($null -ne $json) {
+                $params.Body        = $json
+                $params.ContentType = 'application/json'
+            }
+            $iwrError = $null
+            $resp     = $null
+            # HTTP 4xx/5xx are terminating errors; 3xx (5.1) is a non-terminating one with a response
+            try { $resp = Invoke-WebRequest @params } catch { $iwrError = @($_) }
+
+            $status   = $null
+            $location = $null
+            $detail   = $null
+            $errMsg   = $null
+            if ($resp -and -not $iwrError) {
+                $status = [int]$resp.StatusCode
+                if ($status -ge 300 -and $status -lt 400) { $location = [string]($resp.Headers['Location'] | Select-Object -First 1) }
+            } else {
+                $err = if ($iwrError) { $iwrError[0] } else { $null }
+                $r = if ($err) { $err.Exception.Response } else { $null }
+                if ($resp -and -not $r) { $status = [int]$resp.StatusCode }
+                if ($r) { try { $status = [int]$r.StatusCode } catch {} }
+                if ($status -ge 300 -and $status -lt 400) {
+                    if ($resp) { $location = [string]($resp.Headers['Location'] | Select-Object -First 1) }
+                    elseif ($r -is [System.Net.HttpWebResponse]) { $location = $r.Headers['Location'] }
+                    elseif ($r -and $r.Headers.Location) { $location = [string]$r.Headers.Location }
+                }
+                if (-not $location) {
+                    $detail = if ($err) { $err.ErrorDetails.Message } else { $null }
+                    # Windows PowerShell 5.1: read Meraki's JSON error body from the response stream
+                    if (-not $detail -and $r -is [System.Net.HttpWebResponse]) {
+                        try {
+                            $stream = $r.GetResponseStream()
+                            if ($stream.CanSeek) { $stream.Position = 0 }
+                            $detail = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
+                        } catch {}
+                    }
+                    $errMsg = if ($detail) { $detail } elseif ($err) { $err.Exception.Message } else { 'No response' }
+                }
+            }
+
+            if ($location) {
+                if (++$redirects -gt 5) { throw "$Method $uri failed: too many redirects" }
+                $uri = ([uri]::new([uri]$uri, $location)).AbsoluteUri   # host is checked at the top of the loop
+                continue
+            }
+            if ($status -eq 429 -and $attempt -lt 8) {
+                $attempt++
+                # Honour Meraki's Retry-After header, else back off exponentially
+                $wait = 0.0
+                try {
+                    if ($r -is [System.Net.HttpWebResponse]) {
+                        [void][double]::TryParse([string]$r.Headers['Retry-After'], [ref]$wait)
+                    } elseif ($r.Headers.RetryAfter -and $r.Headers.RetryAfter.Delta) {
+                        $wait = $r.Headers.RetryAfter.Delta.TotalSeconds
+                    }
+                } catch {}
+                if ($wait -le 0) { $wait = [math]::Min(30, [math]::Pow(2, $attempt)) }
+                # Jitter, so parallel workers don't all retry at the same moment
+                Start-Sleep -Milliseconds ([int]($wait * 1000) + (Get-Random -Minimum 50 -Maximum 750))
+                continue
+            }
+            if ($errMsg) { throw "$Method $uri failed ($status): $errMsg" }
+            break
         }
         $data = $null
         if ($resp.Content) { $data = $resp.Content | ConvertFrom-Json }
         if (-not $AllPages) { return $data }
-        $results += $data
+        foreach ($d in @($data)) { $results.Add($d) }
 
         $uri = $null
         $link = ($resp.Headers['Link']) -join ','
         if ($link -match '<([^>]+)>;\s*rel="?next"?') { $uri = $Matches[1] }
     } while ($uri)
+    return $results.ToArray()
+}
+
+function Invoke-MerakiParallel {
+    <#
+        Runs many Meraki calls concurrently in a runspace pool (works on 5.1 and 7+).
+        Requests: objects/hashtables with Key, Path and optional Method, Body, AllPages.
+        Returns a hashtable Key -> [pscustomobject]@{ Ok; Data; Error }.
+    #>
+    param(
+        [object[]]$Requests,
+        [hashtable]$Headers,
+        [string]$Activity = 'Calling Meraki API'
+    )
+    $results = @{}
+    if (-not $Requests -or $Requests.Count -eq 0) { return $results }
+
+    $useHeaders = if ($Headers) { $Headers } else { $script:Headers }
+    $def        = ${function:Invoke-Meraki}.ToString()
+    $worker = {
+        param($Def, $BaseUrl, $Headers, $Method, $Path, $Body, $AllPages)
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference    = 'SilentlyContinue'
+        $script:BaseUrl = $BaseUrl
+        $script:Headers = $Headers
+        ${function:Invoke-Meraki} = [scriptblock]::Create($Def)
+        try {
+            [pscustomobject]@{ Ok = $true; Data = (Invoke-Meraki -Method $Method -Path $Path -Body $Body -AllPages:$AllPages); Error = $null }
+        } catch {
+            [pscustomobject]@{ Ok = $false; Data = $null; Error = "$_" }
+        }
+    }
+
+    $maxParallel = if ($script:MaxParallel) { $script:MaxParallel } else { 6 }
+    $pool = [runspacefactory]::CreateRunspacePool(1, [math]::Max(1, [math]::Min($maxParallel, $Requests.Count)))
+    $pool.Open()
+    $jobs = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($req in $Requests) {
+            $method = if ($req.Method) { $req.Method } else { 'GET' }
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($worker).AddArgument($def).AddArgument($script:BaseUrl).AddArgument($useHeaders).
+                AddArgument($method).AddArgument($req.Path).AddArgument($req.Body).AddArgument([bool]$req.AllPages)
+            $jobs.Add([pscustomobject]@{ Key = $req.Key; PS = $ps; Handle = $ps.BeginInvoke() })
+        }
+
+        $total = $jobs.Count
+        $done  = 0
+        foreach ($j in $jobs) {
+            $out = $j.PS.EndInvoke($j.Handle)
+            $results[$j.Key] = if ($out -and $out.Count -gt 0) { $out[0] } else {
+                $err = if ($j.PS.Streams.Error.Count) { "$($j.PS.Streams.Error[0])" } else { 'No result' }
+                [pscustomobject]@{ Ok = $false; Data = $null; Error = $err }
+            }
+            $j.PS.Dispose()
+            $j.PS = $null
+            $done++
+            if ($done -eq $total -or $done % 5 -eq 0) {
+                Write-Progress -Activity $Activity -Status "$done / $total" -PercentComplete (100 * $done / $total)
+            }
+        }
+    } finally {
+        foreach ($j in $jobs) { if ($j.PS) { try { $j.PS.Stop(); $j.PS.Dispose() } catch {} } }
+        $pool.Close()
+        $pool.Dispose()
+        Write-Progress -Activity $Activity -Completed
+    }
     return $results
+}
+
+function ConvertTo-SafeCsvRow {
+    # Guards CSV exports against formula injection: a text value starting with = + - @ TAB or CR
+    # (e.g. a device named '=HYPERLINK(...)') gets a leading ' so Excel shows it as text.
+    # Use: $rows | ConvertTo-SafeCsvRow | Export-Csv ...
+    param([Parameter(ValueFromPipeline = $true)][object]$InputObject)
+    process {
+        if ($null -eq $InputObject) { return }
+        $o = [ordered]@{}
+        foreach ($p in $InputObject.PSObject.Properties) {
+            $v = $p.Value
+            if ($v -is [string] -and $v -match '^[=+\-@\t\r]' -and $v -notmatch '^-?\d+([.,]\d+)?$') { $v = "'" + $v }
+            $o[$p.Name] = $v
+        }
+        [pscustomobject]$o
+    }
 }
 
 function Select-FromMenu {
@@ -210,14 +361,29 @@ function Get-SafeName([string]$Name) {
 
 function Get-AlertLocations([string]$OrgId, [hashtable]$Headers) {
     # Places that own alert settings: configuration templates and all networks.
-    $items = @()
+    # Cached per org for the session (this script never creates/removes networks or templates).
+    $ck = "locations|$OrgId"
+    if ($script:Cache.ContainsKey($ck)) { return $script:Cache[$ck] }
+    $items = @(); $tplOk = $true
     try {
         $items += Invoke-Meraki -Path "/organizations/$OrgId/configTemplates" -Headers $Headers |
             ForEach-Object { [pscustomobject]@{ Kind = 'Template'; Name = $_.name; Id = $_.id; Bound = $false } }
-    } catch { Write-Warning "Could not read templates: $_" }
+    } catch { $tplOk = $false; Write-Warning "Could not read templates: $_" }
     $items += Invoke-Meraki -Path "/organizations/$OrgId/networks?perPage=1000" -AllPages -Headers $Headers |
         ForEach-Object { [pscustomobject]@{ Kind = 'Network'; Name = $_.name; Id = $_.id; Bound = [bool]$_.isBoundToConfigTemplate } }
-    return @($items | Sort-Object Kind, Name)
+    $sorted = @($items | Sort-Object Kind, Name)
+    if ($tplOk) { $script:Cache[$ck] = $sorted }   # a failed template read is not cached
+    return $sorted
+}
+
+function Format-WebhookUrl([string]$Url) {
+    # Webhook URLs often carry a secret token in the path or query. Show only scheme://host/...
+    if ([string]::IsNullOrWhiteSpace($Url)) { return '' }
+    $u = $null
+    if ([uri]::TryCreate($Url.Trim(), [UriKind]::Absolute, [ref]$u) -and $u.Host) {
+        return "$($u.Scheme)://$($u.Host)/..."
+    }
+    return '(url hidden)'
 }
 
 function Get-LocationLabel([object]$l) {
@@ -289,20 +455,25 @@ function Show-AlertReport([object[]]$Orgs, [object]$CurrentOrg) {
             if (-not $locs) { return }
         }
 
-        $i = 0
+        # Alert settings + webhook servers of every location, in parallel
+        $res = Invoke-MerakiParallel -Activity "Reading alert settings ($($o.name))" -Requests @(
+            foreach ($loc in $locs) {
+                @{ Key = "$($loc.Id)|alerts";   Path = "/networks/$($loc.Id)/alerts/settings" }
+                @{ Key = "$($loc.Id)|webhooks"; Path = "/networks/$($loc.Id)/webhooks/httpServers" }
+            })
+
         foreach ($loc in $locs) {
-            $i++
-            Write-Progress -Activity "Reading alert settings ($($o.name))" -Status $loc.Name -PercentComplete (100 * $i / [math]::Max(1, @($locs).Count))
-            try {
-                # GET /networks/{networkId}/alerts/settings
-                $st = Invoke-Meraki -Path "/networks/$($loc.Id)/alerts/settings"
-            } catch {
-                Write-Warning "$($loc.Name): $_"
-                $rows += [pscustomobject]@{ Org = $o.name; Location = $loc.Name; Kind = $loc.Kind; Scope = 'ERROR'; AlertType = "$_"
+            $ra = $res["$($loc.Id)|alerts"]
+            if (-not $ra -or -not $ra.Ok) {
+                $why = if ($ra) { $ra.Error } else { 'No result' }
+                Write-Warning "$($loc.Name): $why"
+                $rows += [pscustomobject]@{ Org = $o.name; Location = $loc.Name; Kind = $loc.Kind; Scope = 'ERROR'; AlertType = "$why"
                     Enabled = ''; Emails = ''; AllAdmins = ''; Snmp = ''; Webhooks = ''; Filters = '' }
                 continue
             }
-            $srv = Get-HttpServers $loc.Id $script:Headers
+            $st = $ra.Data
+            $rw = $res["$($loc.Id)|webhooks"]
+            $srv = [pscustomobject]@{ Servers = $(if ($rw -and $rw.Ok) { @($rw.Data | Where-Object { $null -ne $_ }) } else { @() }) }
             $nameById = @{}
             foreach ($sv in $srv.Servers) { $nameById[[string]$sv.id] = $sv.name }
 
@@ -336,7 +507,6 @@ function Show-AlertReport([object[]]$Orgs, [object]$CurrentOrg) {
                 EnabledAlerts = $enabled.Count
             }
         }
-        Write-Progress -Activity "Reading alert settings ($($o.name))" -Completed
     }
 
     if (-not $rows) { Write-Host 'Nothing to report.' -ForegroundColor Yellow; return }
@@ -352,7 +522,7 @@ function Show-AlertReport([object[]]$Orgs, [object]$CurrentOrg) {
     if (Read-YesNo 'Export this report to CSV?' $true) {
         $orgName = if ($orgList.Count -eq 1) { Get-SafeName $orgList[0].name } else { 'AllOrgs' }
         $path = Join-Path (Get-Location).Path ("AlertSettings_{0}_{1:yyyyMMdd-HHmmss}.csv" -f $orgName, (Get-Date))
-        $rows | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+        $rows | ConvertTo-SafeCsvRow | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
         Write-Host "Saved to $path" -ForegroundColor Green
     }
 }
@@ -506,17 +676,29 @@ function Copy-AlertSettings([object[]]$Orgs) {
     $drop = Read-YesNo 'If a target rejects alert types (e.g. product type missing), retry without those types?' $true
 
     # ---- Read targets and match webhook servers ----
+    $readRes = Invoke-MerakiParallel -Headers $dstHeaders -Activity 'Reading target alert settings' -Requests @(
+        foreach ($t in $targets) {
+            @{ Key = "$($t.Id)|alerts"; Path = "/networks/$($t.Id)/alerts/settings" }
+            if ($usedIds.Count -gt 0) { @{ Key = "$($t.Id)|webhooks"; Path = "/networks/$($t.Id)/webhooks/httpServers" } }
+        })
+
     $plans = @()
     foreach ($t in $targets) {
         $cur = $null
         $curErr = ''
-        try { $cur = Invoke-Meraki -Path "/networks/$($t.Id)/alerts/settings" -Headers $dstHeaders }
-        catch { $curErr = "$_"; Write-Warning "Could not read current alert settings of '$($t.Name)': $_" }
+        $ra = $readRes["$($t.Id)|alerts"]
+        if ($ra -and $ra.Ok) { $cur = $ra.Data }
+        else {
+            $curErr = if ($ra) { $ra.Error } else { 'No result' }
+            Write-Warning "Could not read current alert settings of '$($t.Name)': $curErr"
+        }
 
         $map = @{}
         $missing = @()
         if ($usedIds.Count -gt 0) {
-            $tsrv = Get-HttpServers $t.Id $dstHeaders
+            $rw = $readRes["$($t.Id)|webhooks"]
+            $tsrv = if ($rw -and $rw.Ok) { [pscustomobject]@{ Ok = $true; Servers = @($rw.Data | Where-Object { $null -ne $_ }) } }
+                    else { [pscustomobject]@{ Ok = $false; Servers = @(); Error = $(if ($rw) { $rw.Error } else { 'No result' }) } }
             if (-not $tsrv.Ok) { Write-Warning "Webhook servers of '$($t.Name)' could not be read: $($tsrv.Error)" }
             foreach ($id in $usedIds) {
                 $s = $srvById[$id]
@@ -537,7 +719,7 @@ function Copy-AlertSettings([object[]]$Orgs) {
     if ($withMissing) {
         Write-Host "`nWebhook servers used by the source that do not exist (same name + URL) in the target:" -ForegroundColor Yellow
         foreach ($p in $withMissing) {
-            Write-Host "  $($p.Target): $((@($p.Missing) | ForEach-Object { "$($_.name) -> $($_.url)" }) -join ' | ')"
+            Write-Host "  $($p.Target): $((@($p.Missing) | ForEach-Object { "$($_.name) -> $(Format-WebhookUrl $_.url)" }) -join ' | ')"
         }
         $createMissing = Read-YesNo 'Create the missing webhook servers in the target(s)? (otherwise those destinations are dropped)' $true
     }
@@ -609,7 +791,7 @@ function Copy-AlertSettings([object[]]$Orgs) {
         $distinct = @($withMissing | ForEach-Object { $_.Missing } | Sort-Object id -Unique)
         Write-Host "`nThe API does not return webhook shared secrets. Enter the secret for each new server (Enter = none)." -ForegroundColor Cyan
         foreach ($s in $distinct) {
-            $sec = Read-Host -Prompt "Shared secret for '$($s.name)' ($($s.url))" -AsSecureString
+            $sec = Read-Host -Prompt "Shared secret for '$($s.name)' ($(Format-WebhookUrl $s.url))" -AsSecureString
             $secrets[[string]$s.id] = (New-Object System.Net.NetworkCredential('', $sec)).Password
         }
     }
@@ -637,14 +819,14 @@ function Copy-AlertSettings([object[]]$Orgs) {
                     if ($secrets[[string]$m.id]) { $body['sharedSecret'] = $secrets[[string]$m.id] }
                     $new = Invoke-Meraki -Method POST -Path "/networks/$($p.TargetId)/webhooks/httpServers" -Body $body -Headers $dstHeaders
                     $map[[string]$m.id] = [string]$new.id
-                    & $addLog $p.Target "webhookServer:$($m.name)" '' $m.url "OK (created, id $($new.id))"
+                    & $addLog $p.Target "webhookServer:$($m.name)" '' (Format-WebhookUrl $m.url) "OK (created, id $($new.id))"
                 } catch {
                     $map[[string]$m.id] = $null
-                    & $addLog $p.Target "webhookServer:$($m.name)" '' $m.url "FAILED: $_"
+                    & $addLog $p.Target "webhookServer:$($m.name)" '' (Format-WebhookUrl $m.url) "FAILED: $_"
                     Write-Warning "$($p.Target): webhook server '$($m.name)': $_"
                 }
             } else {
-                & $addLog $p.Target "webhookServer:$($m.name)" '' $m.url 'Skipped (not created, destination dropped)'
+                & $addLog $p.Target "webhookServer:$($m.name)" '' (Format-WebhookUrl $m.url) 'Skipped (not created, destination dropped)'
             }
         }
 
@@ -680,7 +862,7 @@ function Copy-AlertSettings([object[]]$Orgs) {
     Write-Host "Done. Succeeded: $ok   Dropped (unsupported): $($dropped.Count)   Failed: $failed" -ForegroundColor $(if ($failed -or $dropped) { 'Yellow' } else { 'Green' })
 
     $logPath = Join-Path (Get-Location).Path ("AlertSettingsCopyLog_{0}_{1:yyyyMMdd-HHmmss}.csv" -f (Get-SafeName $dstOrg.name), (Get-Date))
-    $log | Export-Csv -Path $logPath -NoTypeInformation -Encoding UTF8
+    $log | ConvertTo-SafeCsvRow | Export-Csv -Path $logPath -NoTypeInformation -Encoding UTF8
     Write-Host "Change log written to $logPath" -ForegroundColor Green
 }
 
@@ -699,30 +881,34 @@ $org = if ($orgs.Count -eq 1) { $orgs[0] } else {
 }
 Write-Host "Organization: $($org.name)" -ForegroundColor Green
 
-while ($true) {
-    Write-Host "`n------------- Main menu -------------" -ForegroundColor Cyan
-    Write-Host "  Organization: $($org.name)"
-    Write-Host '  [1] View (read-only) - alert settings per network/template'
-    Write-Host '  [2] Copy             - copy alert settings to other networks/templates (same or other org)'
-    if ($orgs.Count -gt 1) { Write-Host '  [O] Switch organization' }
-    Write-Host '  [Q] Quit'
-    $choice = Read-Host 'Choice'
+try {
+    while ($true) {
+        Write-Host "`n------------- Main menu -------------" -ForegroundColor Cyan
+        Write-Host "  Organization: $($org.name)"
+        Write-Host '  [1] View (read-only) - alert settings per network/template'
+        Write-Host '  [2] Copy             - copy alert settings to other networks/templates (same or other org)'
+        if ($orgs.Count -gt 1) { Write-Host '  [O] Switch organization' }
+        Write-Host '  [Q] Quit'
+        $choice = Read-Host 'Choice'
 
-    try {
-        switch -Regex ($choice) {
-            '^1$'    { Show-AlertReport $orgs $org }
-            '^2$'    { Copy-AlertSettings $orgs }
-            '^[oO]$' {
-                if ($orgs.Count -gt 1) {
-                    $org = Select-FromMenu -Items $orgs -Title 'Select organization' -Label { param($o) "$($o.name)  ($($o.id))" }
+        try {
+            switch -Regex ($choice) {
+                '^1$'    { Show-AlertReport $orgs $org }
+                '^2$'    { Copy-AlertSettings $orgs }
+                '^[oO]$' {
+                    if ($orgs.Count -gt 1) {
+                        $org = Select-FromMenu -Items $orgs -Title 'Select organization' -Label { param($o) "$($o.name)  ($($o.id))" }
+                    }
                 }
+                '^[qQ]$' { $script:Headers = $null; Write-Host 'Bye.'; return }
+                default  { Write-Host 'Invalid choice.' -ForegroundColor Yellow }
             }
-            '^[qQ]$' { $script:Headers = $null; Write-Host 'Bye.'; return }
-            default  { Write-Host 'Invalid choice.' -ForegroundColor Yellow }
+        } catch {
+            Write-Host "Error: $_" -ForegroundColor Red
         }
-    } catch {
-        Write-Host "Error: $_" -ForegroundColor Red
     }
+} finally {
+    $script:Headers = $null
 }
 
 #endregion
