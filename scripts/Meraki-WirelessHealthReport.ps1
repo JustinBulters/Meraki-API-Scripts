@@ -393,29 +393,59 @@ function Show-FullReport([object[]]$OrgList, [string]$ScopeName) {
     if (-not $rows) { Write-Host 'No access points found.' -ForegroundColor Yellow; return }
     $rows | Sort-Object Org, Network, AP |
         Format-Table Network, AP, Model, Status, RfProfile, UtilMaxPct, Clients, TotalFailures, FailureRatePct -AutoSize | Out-Host
-    $online = @($rows | Where-Object Status -eq 'online').Count
-    Write-Host ("{0} AP(s), {1} online. Timespan: {2}. Client count is the number of clients right now." -f $rows.Count, $online, $d.Span.Label) -ForegroundColor Cyan
+    Write-Host ("{0} AP(s) ({1}). Timespan: {2}. Client count is the number of clients right now." -f $rows.Count, (Get-StatusSummary $rows), $d.Span.Label) -ForegroundColor Cyan
     Export-HealthCsv $rows 'WirelessHealth' $ScopeName
+}
+
+function Get-StatusSummary([object[]]$Rows) {
+    # e.g. "40 online, 2 alerting, 1 offline, 3 dormant"
+    $parts = @($Rows | Group-Object Status | Sort-Object Name | ForEach-Object {
+        $n = if ($_.Name) { $_.Name } else { 'unknown' }
+        "$($_.Count) $n"
+    })
+    return ($parts -join ', ')
+}
+
+function Write-ExcludedNote([object[]]$All, [object[]]$Included, [string]$Reason) {
+    # Reports 2 and 3 only show APs that have data. Say how many were left out, by status,
+    # so it is clear that alerting/offline/dormant APs were checked and not silently skipped.
+    $kept = @{}
+    foreach ($r in $Included) { $kept[$r.Serial] = $true }
+    $left = @($All | Where-Object { -not $kept.ContainsKey($_.Serial) })
+    if ($left.Count -gt 0) {
+        Write-Host ("{0} AP(s) not shown ({1}): {2}." -f $left.Count, $Reason, (Get-StatusSummary $left)) -ForegroundColor DarkGray
+    }
 }
 
 function Show-WorstUtilization([object[]]$OrgList, [string]$ScopeName) {
     $d = Get-HealthData $OrgList $ScopeName
     if (-not $d) { return }
-    $rows = @($d.Rows | Where-Object { $null -ne $_.UtilMaxPct } | Sort-Object UtilMaxPct -Descending | Select-Object -First 20)
-    if (-not $rows) { Write-Host 'No channel utilization data available.' -ForegroundColor Yellow; return }
+    $withData = @($d.Rows | Where-Object { $null -ne $_.UtilMaxPct })
+    $rows = @($withData | Sort-Object UtilMaxPct -Descending | Select-Object -First 20)
+    if (-not $rows) {
+        Write-Host 'No channel utilization data available.' -ForegroundColor Yellow
+        Write-ExcludedNote @($d.Rows) @() 'no utilization data in this timespan'
+        return
+    }
     Write-Host "`nWorst 20 APs by channel utilization (highest band, average over: $($d.Span.Label))" -ForegroundColor Cyan
     $rows | Format-Table Network, AP, Model, Status, Util24GhzPct, Util5GhzPct, Util6GhzPct, UtilMaxPct, Clients -AutoSize | Out-Host
+    Write-ExcludedNote @($d.Rows) $withData 'no utilization data in this timespan'
     Export-HealthCsv $rows 'WirelessWorstUtilization' $ScopeName
 }
 
 function Show-MostFailures([object[]]$OrgList, [string]$ScopeName) {
     $d = Get-HealthData $OrgList $ScopeName
     if (-not $d) { return }
-    $rows = @($d.Rows | Where-Object { $null -ne $_.TotalFailures -and $_.TotalFailures -gt 0 } |
-        Sort-Object TotalFailures -Descending | Select-Object -First 20)
-    if (-not $rows) { Write-Host 'No connection failures found in this timespan.' -ForegroundColor Green; return }
+    $withData = @($d.Rows | Where-Object { $null -ne $_.TotalFailures -and $_.TotalFailures -gt 0 })
+    $rows = @($withData | Sort-Object TotalFailures -Descending | Select-Object -First 20)
+    if (-not $rows) {
+        Write-Host 'No connection failures found in this timespan.' -ForegroundColor Green
+        Write-ExcludedNote @($d.Rows) @() 'no failures or no connection data'
+        return
+    }
     Write-Host "`nTop 20 APs by connection failures ($($d.Span.Label); association + authentication + DHCP + DNS)" -ForegroundColor Cyan
-    $rows | Format-Table Network, AP, Model, AssocFailures, AuthFailures, DhcpFailures, DnsFailures, TotalFailures, Successes, FailureRatePct -AutoSize | Out-Host
+    $rows | Format-Table Network, AP, Model, Status, AssocFailures, AuthFailures, DhcpFailures, DnsFailures, TotalFailures, Successes, FailureRatePct -AutoSize | Out-Host
+    Write-ExcludedNote @($d.Rows) $withData 'no failures or no connection data'
     Export-HealthCsv $rows 'WirelessMostFailures' $ScopeName
 }
 
