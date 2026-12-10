@@ -98,6 +98,7 @@ function Invoke-Meraki {
         $script:RateLimiter = [hashtable]::Synchronized(@{ Next = [datetime]::UtcNow; IntervalMs = 110 })
     }
     $rl = $script:RateLimiter
+    $pagesSeen = New-Object 'System.Collections.Generic.HashSet[string]'
     do {
         $attempt   = 0
         $redirects = 0
@@ -198,9 +199,13 @@ function Invoke-Meraki {
         if (-not $AllPages) { return $data }
         foreach ($d in @($data)) { $results.Add($d) }
 
+        [void]$pagesSeen.Add($uri)
         $uri = $null
         $link = ($resp.Headers['Link']) -join ','
         if ($link -match '<([^>]+)>;\s*rel="?next"?') { $uri = $Matches[1] }
+        # Some endpoints (e.g. configurationChanges) keep returning a 'next' link to a page that was
+        # already fetched: stop there instead of looping forever.
+        if ($uri -and $pagesSeen.Contains($uri)) { $uri = $null }
     } while ($uri)
     return $results.ToArray()
 }

@@ -6,6 +6,7 @@ rf-change-*
 rf-copy-*
 *.json
 MerakiBackup_*/
+test-logs/
 
 # Local config / secrets
 config/settings.json

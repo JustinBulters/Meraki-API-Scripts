@@ -10,6 +10,9 @@
     Reports licensing and hardware lifecycle for one organization or all organizations:
 
       GET /organizations/{orgId}/licenses/overview   co-term shape OR per-device shape
+                                                     (subscription orgs: unsupported, see next line)
+      GET /administered/licensing/subscription/subscriptions?organizationIds[]={orgId}
+                                                     subscriptions: status, start/end date, seats
       GET /organizations/{orgId}/licenses            per-device licenses (co-term orgs: unavailable, skipped)
       GET /organizations/{orgId}/inventory/devices   EoX (end-of-sale / end-of-support) and license expiry
       GET /organizations/{orgId}/networks            network names
@@ -68,6 +71,7 @@ function Invoke-Meraki {
         $script:RateLimiter = [hashtable]::Synchronized(@{ Next = [datetime]::UtcNow; IntervalMs = 110 })
     }
     $rl = $script:RateLimiter
+    $pagesSeen = New-Object 'System.Collections.Generic.HashSet[string]'
     do {
         $attempt   = 0
         $redirects = 0
@@ -168,9 +172,13 @@ function Invoke-Meraki {
         if (-not $AllPages) { return $data }
         foreach ($d in @($data)) { $results.Add($d) }
 
+        [void]$pagesSeen.Add($uri)
         $uri = $null
         $link = ($resp.Headers['Link']) -join ','
         if ($link -match '<([^>]+)>;\s*rel="?next"?') { $uri = $Matches[1] }
+        # Some endpoints (e.g. configurationChanges) keep returning a 'next' link to a page that was
+        # already fetched: stop there instead of looping forever.
+        if ($uri -and $pagesSeen.Contains($uri)) { $uri = $null }
     } while ($uri)
     return $results.ToArray()
 }
@@ -322,8 +330,12 @@ function ConvertTo-UtcDate($Value) {
     # Works whether ConvertFrom-Json gave us a string or already a DateTime (Windows PowerShell 5.1 / 7+)
     if ($null -eq $Value -or "$Value" -eq '') { return $null }
     if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
-    try { return ([DateTimeOffset]::Parse("$Value", [Globalization.CultureInfo]::InvariantCulture)).UtcDateTime }
-    catch { return $null }
+    # The co-term overview returns dates like "Mar 5, 2029 UTC", which .NET cannot parse with the suffix
+    $text = ("$Value".Trim()) -replace '\s+UTC$', ''
+    $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$d)) { return $d }
+    return $null
 }
 
 function Format-Date($Value) {
@@ -365,13 +377,50 @@ function Read-ExpiryDays {
 function Get-LicenseOverview([object]$Org) {
     # Co-term shape:    status, expirationDate, licensedDeviceCounts
     # Per-device shape: licenseCount, states, licenseTypes, systemsManager
+    # Subscription orgs: this call answers 400 "Unsupported for organizations in subscriptions licensing"
     try { return Invoke-Meraki -Path "/organizations/$($Org.id)/licenses/overview" }
-    catch { Write-Host "Could not read license overview of '$($Org.name)': $_" -ForegroundColor Red; return $null }
+    catch {
+        if ("$_" -match 'subscriptions licensing') { return [pscustomobject]@{ licensingModel = 'subscription' } }
+        Write-Host "Could not read license overview of '$($Org.name)': $_" -ForegroundColor Red
+        return $null
+    }
+}
+
+function Get-SubscriptionRows([object]$Org) {
+    # Subscription licensing: one row per subscription, in the same columns as the other license rows
+    try {
+        $subs = @(Invoke-Meraki -Path "/administered/licensing/subscription/subscriptions?organizationIds[]=$($Org.id)&perPage=100" -AllPages)
+    } catch {
+        Write-Host "  Could not read subscriptions of '$($Org.name)': $_" -ForegroundColor Red
+        return @()
+    }
+    foreach ($s in $subs) {
+        $days  = Get-DaysLeft $s.endDate
+        $types = @($s.productTypes) -join ', '
+        $seats = if ($s.counts -and $s.counts.seats) { "seats $($s.counts.seats.assigned)/$($s.counts.seats.limit)" } else { '' }
+        [pscustomobject]@{
+            Organization   = $Org.name
+            Model          = 'Subscription'
+            LicenseType    = ("$($s.subscriptionId) $(if ($s.description) { "($($s.description)) " })[$types] $seats").Trim()
+            Serial         = ''
+            Network        = ''
+            State          = $s.status
+            ActivationDate = Format-Date $s.startDate
+            ExpirationDate = Format-Date $s.endDate
+            DaysLeft       = $days
+            # A canceled / expired subscription shows its status instead of "OK" based on the end date
+            Flag           = if (-not $s.status -or $s.status -eq 'active') { Get-ExpiryFlag $days $s.status } else { "$($s.status)".ToUpper() }
+            OrderNumber    = $s.webOrderId
+        }
+    }
 }
 
 function Show-LicenseOverview([object]$Ov) {
     if ($null -eq $Ov) { return }
-    if ((Test-ObjProperty $Ov 'licenseCount') -or (Test-ObjProperty $Ov 'states')) {
+    if (Test-ObjProperty $Ov 'licensingModel') {
+        Write-Host '  Licensing model: subscription' -ForegroundColor Green
+    }
+    elseif ((Test-ObjProperty $Ov 'licenseCount') -or (Test-ObjProperty $Ov 'states')) {
         Write-Host '  Licensing model: per-device' -ForegroundColor Green
         if (Test-ObjProperty $Ov 'licenseCount') { Write-Host "  Total licenses: $($Ov.licenseCount)" }
         if (Test-ObjProperty $Ov 'states') {
@@ -436,7 +485,7 @@ function Get-PerDeviceLicenses([object]$Org, [hashtable]$NetNames) {
             Model          = 'Per-device'
             LicenseType    = $l.licenseType
             Serial         = $l.deviceSerial
-            Network        = $NetNames[$l.networkId]
+            Network        = if ($l.networkId) { $NetNames[$l.networkId] } else { '' }
             State          = $l.state
             ActivationDate = Format-Date $l.activationDate
             ExpirationDate = Format-Date $l.expirationDate
@@ -464,7 +513,8 @@ function Get-EoxRows([object]$Org, [hashtable]$NetNames) {
             Model              = $d.model
             Name               = $d.name
             ProductType        = $d.productType
-            Network            = $NetNames[$d.networkId]
+            # Inventory also lists devices that are not in a network (networkId = null)
+            Network            = if ($d.networkId) { $NetNames[$d.networkId] } else { '(not in a network)' }
             EoxStatus          = $eoxStatus
             EndOfSale          = if ($null -ne $eox) { Format-Date $eox.endOfSaleAt } else { '' }
             EndOfSupport       = if ($null -ne $eox) { Format-Date $eox.endOfSupportAt } else { '' }
@@ -493,8 +543,14 @@ function Show-LicenseReport([object[]]$Orgs, [bool]$IncludeLicenses) {
         if ($IncludeLicenses) {
             $ov = Get-LicenseOverview $o
             Show-LicenseOverview $ov
-            if (Test-ObjProperty $ov 'expirationDate') { $allLic += @(New-CotermRow $o $ov) }
-            $allLic += @(Get-PerDeviceLicenses $o $netNames)
+            if (Test-ObjProperty $ov 'licensingModel') {
+                $subRows = @(Get-SubscriptionRows $o)
+                if ($subRows) { $subRows | Format-Table LicenseType, State, ActivationDate, ExpirationDate, DaysLeft, Flag -AutoSize | Out-Host }
+                $allLic += $subRows
+            } else {
+                if (Test-ObjProperty $ov 'expirationDate') { $allLic += @(New-CotermRow $o $ov) }
+                $allLic += @(Get-PerDeviceLicenses $o $netNames)
+            }
         }
         $allEox += @(Get-EoxRows $o $netNames)
     }

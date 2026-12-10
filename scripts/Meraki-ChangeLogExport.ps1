@@ -15,7 +15,8 @@
 
     The window is set with t0 (now minus N days, UTC). The API allows at most 365 days back
     and does not accept timespan together with t0, so only t0 is sent. Admin and network
-    filters are applied to the results on this side.
+    filters are applied to the results on this side. More than 5000 changes are read page by
+    page with endingBefore (the API's own 'next' link points to newer changes, not older ones).
 
     Run the script and follow the menus:
 
@@ -67,6 +68,7 @@ function Invoke-Meraki {
         $script:RateLimiter = [hashtable]::Synchronized(@{ Next = [datetime]::UtcNow; IntervalMs = 110 })
     }
     $rl = $script:RateLimiter
+    $pagesSeen = New-Object 'System.Collections.Generic.HashSet[string]'
     do {
         $attempt   = 0
         $redirects = 0
@@ -167,9 +169,13 @@ function Invoke-Meraki {
         if (-not $AllPages) { return $data }
         foreach ($d in @($data)) { $results.Add($d) }
 
+        [void]$pagesSeen.Add($uri)
         $uri = $null
         $link = ($resp.Headers['Link']) -join ','
         if ($link -match '<([^>]+)>;\s*rel="?next"?') { $uri = $Matches[1] }
+        # Some endpoints (e.g. configurationChanges) keep returning a 'next' link to a page that was
+        # already fetched: stop there instead of looping forever.
+        if ($uri -and $pagesSeen.Contains($uri)) { $uri = $null }
     } while ($uri)
     return $results.ToArray()
 }
@@ -312,12 +318,37 @@ function Read-DaysBack {
 
 #region ================= Data collection =================
 
-function Get-ChangesForOrg([object]$Org, [int]$Days) {
+function ConvertTo-ChangeTs($Value) {
+    # A change's ts as an ISO 8601 UTC string with microseconds (PowerShell 7 turns it into a DateTime)
+    if ($Value -is [datetime]) {
+        return $Value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return "$Value"
+}
+
+function Get-ChangesForOrg([object]$Org, [int]$Days, [int]$PerPage = 5000) {
     # t0 = start of the window in UTC, ISO 8601. The API maximum is 365 days back.
     $t0 = (Get-Date).ToUniversalTime().AddDays(-$Days).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
-    $path = "/organizations/$($Org.id)/configurationChanges?t0=$([uri]::EscapeDataString($t0))&perPage=5000"
     Write-Host "Reading configuration changes of '$($Org.name)' since $t0 ..." -ForegroundColor DarkGray
-    return @(Invoke-Meraki -Path $path -AllPages)
+    # The API lists the newest change first. Its 'next' link points to NEWER changes and keeps returning
+    # the newest one, so -AllPages would loop. Page back in time instead: ask for the changes before the
+    # oldest one received so far, until a page is not full.
+    $all  = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $endingBefore = $null
+    for ($page = 1; $page -le 500; $page++) {
+        $path = "/organizations/$($Org.id)/configurationChanges?t0=$([uri]::EscapeDataString($t0))&perPage=$PerPage"
+        if ($endingBefore) { $path += "&endingBefore=$([uri]::EscapeDataString($endingBefore))" }
+        $items = @(Invoke-Meraki -Path $path | Where-Object { $null -ne $_ })
+        $new = 0
+        foreach ($c in $items) {
+            $key = '{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f (ConvertTo-ChangeTs $c.ts), $c.adminId, $c.networkId, $c.page, $c.label, $c.oldValue, $c.newValue
+            if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $all.Add($c); $new++ }
+        }
+        if ($items.Count -lt $PerPage -or $new -eq 0) { break }
+        $endingBefore = ConvertTo-ChangeTs $items[$items.Count - 1].ts
+    }
+    return $all.ToArray()
 }
 
 function Get-NetworkList([object[]]$Orgs) {
