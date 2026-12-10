@@ -18,7 +18,7 @@ Every script is menu-driven:
 |---|---|
 | [`Meraki-DeviceInventory.ps1`](scripts/Meraki-DeviceInventory.ps1) | Inventory of every device in one or all organizations (model, serial, network, tags, firmware, status, IPs), plus counts per model and type. |
 | [`Meraki-DeviceStatusReport.ps1`](scripts/Meraki-DeviceStatusReport.ps1) | Devices that are offline, alerting or dormant, with when each was last seen. Can be filtered by network and product type. |
-| [`Meraki-LicenseReport.ps1`](scripts/Meraki-LicenseReport.ps1) | License overview (co-term and per-device), licenses that expire within N days, and end-of-sale / end-of-support status. |
+| [`Meraki-LicenseReport.ps1`](scripts/Meraki-LicenseReport.ps1) | License overview (co-term, per-device and subscription), licenses that expire within N days, and end-of-sale / end-of-support status. |
 | [`Meraki-ClientReport.ps1`](scripts/Meraki-ClientReport.ps1) | Clients per network over a chosen time span, and the top 20 clients by usage. |
 | [`Meraki-UplinkHealthReport.ps1`](scripts/Meraki-UplinkHealthReport.ps1) | MX/Z/MG uplink status, loss and latency. Flags devices running on a backup or cellular uplink. |
 | [`Meraki-AdminAudit.ps1`](scripts/Meraki-AdminAudit.ps1) | Dashboard admins: admins without 2FA, inactive admins, and a cross-organization matrix. |
@@ -113,33 +113,46 @@ Large organizations can still take a while, and other API integrations on the sa
 
 ## Status
 
-The scripts parse on PowerShell 5.1 and 7, but most have not been run against a live Meraki organization yet. Try each change option on a test network or organization first.
+On 2026-12-10 the **read-only options** of every script were run against 4 live organizations
+(1,241 devices: access points and MS / Catalyst switches) on Windows PowerShell 5.1 and PowerShell 7.
+A test harness answered the menus and blocked every request other than GET, so nothing was changed.
+The **change options were not run**: try each change option on a test network or organization first.
 
-| Script | Tested against a live organization |
-|---|---|
-| `Meraki-DeviceInventory.ps1` | Not yet |
-| `Meraki-DeviceStatusReport.ps1` | Not yet |
-| `Meraki-LicenseReport.ps1` | Not yet |
-| `Meraki-ClientReport.ps1` | Not yet |
-| `Meraki-UplinkHealthReport.ps1` | Not yet |
-| `Meraki-AdminAudit.ps1` | Not yet |
-| `Meraki-ChangeLogExport.ps1` | Not yet |
-| `Meraki-WirelessHealthReport.ps1` | Not yet |
-| `Meraki-OutdoorApReport.ps1` | Not yet |
-| `Meraki-PoeReport.ps1` | Not yet |
-| `Meraki-SnmpReport.ps1` | Not yet |
-| `Meraki-RfProfileTool.ps1` | Not yet |
-| `Meraki-RfProfileTool-v2.ps1` | Not yet |
-| `Meraki-SsidTool.ps1` | Not yet |
-| `Meraki-ApNamingTool.ps1` | Not yet |
-| `Meraki-SwitchPortTool.ps1` | Not yet |
-| `Meraki-SwitchPortCopy.ps1` | Not yet |
-| `Meraki-OrgDeploy.ps1` | Not yet |
-| `Meraki-FirmwareTool.ps1` | Not yet |
-| `Meraki-NetworkBulkCreate.ps1` | Not yet |
-| `Meraki-TemplateBindingTool.ps1` | Not yet |
-| `Meraki-AlertSettingsCopy.ps1` | Not yet |
-| `Meraki-ConfigBackup.ps1` | Not yet |
+| Script | Read-only options tested live | Result |
+|---|---|---|
+| `Meraki-DeviceInventory.ps1` | 1, 2, 3 | OK |
+| `Meraki-DeviceStatusReport.ps1` | 1, 2 | OK |
+| `Meraki-LicenseReport.ps1` | 1, 2 | OK after fixes (co-term, subscription) |
+| `Meraki-ClientReport.ps1` | 1, 2 | OK after fix |
+| `Meraki-UplinkHealthReport.ps1` | 1, 2 | Runs; not verified with data (no MX / Z / MG in the test orgs) |
+| `Meraki-AdminAudit.ps1` | 1, 2, 3, 4 | OK |
+| `Meraki-ChangeLogExport.ps1` | 1 | OK after fix |
+| `Meraki-WirelessHealthReport.ps1` | 1, 2, 3 | OK |
+| `Meraki-OutdoorApReport.ps1` | 1, 2 | OK |
+| `Meraki-PoeReport.ps1` | 1 | OK |
+| `Meraki-SnmpReport.ps1` | 1, 2 | OK |
+| `Meraki-RfProfileTool.ps1` | 1 (view) | OK |
+| `Meraki-RfProfileTool-v2.ps1` | 1 (view) | OK |
+| `Meraki-SsidTool.ps1` | 1 (view) | OK |
+| `Meraki-ApNamingTool.ps1` | 1 (export) | OK |
+| `Meraki-SwitchPortTool.ps1` | 1 (report) | OK |
+| `Meraki-SwitchPortCopy.ps1` | 2 (save to JSON) | OK |
+| `Meraki-OrgDeploy.ps1` | 3 (list organizations) | OK |
+| `Meraki-FirmwareTool.ps1` | 1 (report) | OK |
+| `Meraki-NetworkBulkCreate.ps1` | 1 (template), 2 (validate) | OK |
+| `Meraki-TemplateBindingTool.ps1` | 1 (report) | OK |
+| `Meraki-AlertSettingsCopy.ps1` | 1 (view) | OK |
+| `Meraki-ConfigBackup.ps1` | 1 (backup), 3 (compare live) | OK. Option 2 (compare two backups on disk) not run |
+
+Fixed during this test:
+
+- **All scripts:** paging could loop forever when the API kept returning a `next` link to a page it had
+  already sent (the change log does this). Paging now stops there.
+- **ChangeLogExport:** hung on every organization with changes; now pages back in time and drops duplicates.
+- **LicenseReport:** crashed on inventory devices that are not in a network, showed no co-term expiry date,
+  and showed only an error for organizations on subscription licensing. Subscriptions (status, dates, seats)
+  are now part of the report.
+- **ClientReport:** both reports failed on PowerShell 7 because of how first/last-seen times were read.
 
 Ran a script successfully against a real organization? Open an issue with the script name and your PowerShell version, so this table can be updated.
 

@@ -21,4 +21,6 @@ Do not report them again as findings, and do not "fix" them unless the owner ask
   follows redirects by hand (after checking the host). All calls, also from parallel runspaces, share one
   pacer ($script:RateLimiter, 110 ms per call) so the script stays under Meraki's ~10 calls/s per org;
   a 429 pauses that shared pacer instead of each worker backing off on its own.
+- `Invoke-Meraki -AllPages` stops when the `next` link points to a page it already fetched
+  (configurationChanges does that). ChangeLogExport pages back in time with `endingBefore` instead.
 - Every CSV export goes through `ConvertTo-SafeCsvRow` (formula-injection guard).
